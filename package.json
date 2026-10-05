@@ -1,0 +1,38 @@
+{
+  "name": "milracle-api",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "packageManager": "pnpm@10.26.1",
+  "scripts": {
+    "dev": "node scripts/dev-server.js",
+    "dev:vercel": "vercel dev",
+    "build": "node scripts/run-migrations.js",
+    "db:init": "node scripts/init-db.js",
+    "db:migrate": "node scripts/run-migrations.js",
+    "db:all": "node scripts/run-db-all.js",
+    "db:check-columns": "node scripts/check-columns.js",
+    "db:backfill-record-hash": "node scripts/backfill-record-file-hash.mjs",
+    "backup:db": "node scripts/backup-database.js",
+    "restore:db": "node scripts/restore-database.js",
+    "clean:codes": "node scripts/clean-expired-codes.js",
+    "check:openapi": "node scripts/validate-openapi.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.956.0",
+    "@vercel/postgres": "^0.10.0",
+    "adm-zip": "^0.5.16",
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^17.2.3",
+    "formidable": "^3.5.4",
+    "ioredis": "^5.8.2",
+    "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^8.0.5"
+  },
+  "devDependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0"
+  }
+}

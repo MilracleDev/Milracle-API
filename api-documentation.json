@@ -1,0 +1,3860 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Milracle API",
+    "description": "Milracle音游平台API文档 - 谱面分享、成绩记录、用户管理等功能",
+    "version": "2.0.0",
+    "contact": {
+      "name": "Milracle Team"
+    }
+  },
+  "tags": [
+    {
+      "name": "认证 (Auth)"
+    },
+    {
+      "name": "谱面 (Charts)"
+    },
+    {
+      "name": "成绩 (Scores)"
+    },
+    {
+      "name": "用户 (User)"
+    },
+    {
+      "name": "管理员 (Admin)"
+    },
+    {
+      "name": "内容 (Content)"
+    },
+    {
+      "name": "游玩记录 (Records)"
+    },
+    {
+      "name": "资源包 (Resource Packs)"
+    },
+    {
+      "name": "上传 (Upload)"
+    },
+    {
+      "name": "工具 (Utils)"
+    },
+    {
+      "name": "工单 (Tickets)"
+    }
+  ],
+  "paths": {
+    "/api/v2/auth": {
+      "get": {
+        "description": "重定向认证操作，包括 Milkloud OIDC 登录与回调。Milkloud 回调会规范化头像 URL；仅当用户当前头像为空/默认头像或已是 Milkloud 头像时同步 Milkloud 头像，避免覆盖用户上传的本地头像。",
+        "summary": "重定向认证操作 (OIDC / OAuth2 回调)",
+        "tags": [
+          "认证 (Auth)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "milkloud-login: 重定向至 Milkloud 认证页。milkloud-callback: 接收 OIDC 回调 code 并由于后端处理。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "milkloud-login",
+                "milkloud-callback",
+                "oauth-authorize",
+                "oauth-token"
+              ]
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "授权码，用于 milkloud-callback",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "防伪随机码",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功 (action=milkloud-callback)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "refreshToken": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Refresh Token，90天有效期。best-effort：服务端写入 RefreshTokens 表失败（DB 慢/表缺失等）时降级为 null 且登录/回调仍成功"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/User"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "302": {
+            "description": "重定向至外部提供商 (action=milkloud-login)"
+          }
+        }
+      },
+      "post": {
+        "summary": "认证操作",
+        "deprecated": false,
+        "description": "根据 action 执行认证与账号生命周期相关操作：login（用户名或邮箱+密码登录）、register（注册并进入待激活）、verify（发送邮箱验证码）、activate（验证码激活账号）、reset-password（单动作密码重置：仅传 email 发送重置码；传 email+code+newPassword 完成重置）、logout、refresh，以及 Milkloud OIDC 登录。",
+        "tags": [
+          "认证 (Auth)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。login=登录，logout=登出（可传 refreshToken 以撤销），refresh=用 Refresh Token 换取新的 Access Token，register=注册，verify=发送验证码，reset-password=密码重置（单动作，见请求体说明），activate=激活账号（用验证码），milkloud-login=发起 Milkloud 登录，milkloud-callback=Milkloud OIDC 回调",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "login",
+                "logout",
+                "refresh",
+                "register",
+                "verify",
+                "reset-password",
+                "activate",
+                "milkloud-login",
+                "milkloud-callback",
+                "oauth-authorize",
+                "oauth-token"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "login": {
+                        "type": "string",
+                        "description": "用户名或邮箱"
+                      },
+                      "password": {
+                        "type": "string",
+                        "description": "密码"
+                      }
+                    },
+                    "required": [
+                      "login",
+                      "password"
+                    ],
+                    "description": "登录 (action=login)。注意：若用户邮箱未验证(`status !== 'active'`)，登录将被拒绝（403），并会发送激活验证码到用户邮箱。激活后可通过 `activate` 操作完成验证后再登录。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "string",
+                        "format": "email"
+                      },
+                      "username": {
+                        "type": "string"
+                      },
+                      "password": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "email",
+                      "username",
+                      "password"
+                    ],
+                    "description": "注册 (action=register)：创建用户并将其设置为 status='pending'，同时发送邮箱验证码。注册成功会返回用户信息（status='pending'）并触发向邮箱发送验证码；用户需使用 `activate` 操作提供验证码以完成激活。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "string",
+                        "format": "email"
+                      }
+                    },
+                    "required": [
+                      "email"
+                    ],
+                    "description": "发送验证码 (action=verify)。速率限制：每个邮箱 30 秒一次；超过限制将返回 429。验证码会被写入数据库并同时写入 Redis（5 分钟过期）。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "string",
+                        "format": "email"
+                      },
+                      "code": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "email",
+                      "code"
+                    ],
+                    "description": "激活账号 (action=activate)：使用验证码激活未完成注册的账号或激活待验证的用户。优先校验 Redis，校验成功后会设置用户状态为 active。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "string",
+                        "format": "email"
+                      },
+                      "code": {
+                        "type": "string"
+                      },
+                      "newPassword": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "email",
+                      "code",
+                      "newPassword"
+                    ],
+                    "description": "密码重置 (action=reset-password) 完成重置模式：提交 email+code+newPassword，服务端会优先检查 Redis 中的验证码，命中后清理 Redis + DB 条目并允许重置。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "string",
+                        "format": "email"
+                      }
+                    },
+                    "required": [
+                      "email"
+                    ],
+                    "description": "密码重置 (action=reset-password) 发送验证码模式：仅提交 email。速率限制：每个邮箱 30 秒一次；超过限制将返回 429。服务端会生成重置验证码并写入数据库与 Redis（5 分钟过期），再尝试向用户邮箱发送验证码。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "refreshToken": {
+                        "type": "string",
+                        "description": "Refresh Token（可选）。提供时服务端会撤销该 token；不提供时仅清除 Cookie"
+                      }
+                    },
+                    "description": "登出 (action=logout)。可选传入 refreshToken 以从服务端撤销该令牌（防止继续使用）。同时会清除 token 和 refreshToken Cookie。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "refreshToken": {
+                        "type": "string",
+                        "description": "有效的 Refresh Token（90天有效期）"
+                      }
+                    },
+                    "required": [
+                      "refreshToken"
+                    ],
+                    "description": "刷新 Access Token (action=refresh)。提交有效的 Refresh Token，服务端会验证并轮换（旧 token 立即失效），返回新的 Access Token 与 Refresh Token 对。"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string",
+                      "example": "jwt-token-string"
+                    },
+                    "refreshToken": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Refresh Token（login / milkloud-callback / refresh 操作返回），90天有效期，用于换取新的 Access Token。best-effort：服务端写入 RefreshTokens 表失败（DB 慢/连接池耗尽/表缺失）时自动降级为 null，登录仍成功并仅下发 Access Token 双轨（Authorization 头 + HttpOnly Cookie）"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/User"
+                    },
+                    "message": {
+                      "type": "string",
+                      "example": "登录成功"
+                    },
+                    "warning": {
+                      "type": "string",
+                      "description": "Optional server warning (e.g., SMTP not configured)"
+                    },
+                    "code": {
+                      "type": "string",
+                      "description": "In non-production environments, verification/reset code may be returned for debugging"
+                    },
+                    "messageId": {
+                      "type": "string",
+                      "description": "Message ID from mailer if available"
+                    }
+                  },
+                  "example": {
+                    "token": "jwt-token-string",
+                    "user": {
+                      "id": "u123",
+                      "username": "testuser",
+                      "email": "user@example.com",
+                      "avatar_url": "https://xxx.com/avatar.png",
+                      "role": "user",
+                      "created_at": "2025-01-01T12:00:00Z"
+                    },
+                    "message": "登录成功"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "201": {
+            "description": "Created (used for registration)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/User"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "参数不合法",
+                  "code": "bad_request"
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "认证失败/未授权",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Invalid credentials",
+                  "code": "unauthorized"
+                }
+              }
+            },
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden（如邮箱未验证、账号封禁；或需要管理员权限的操作）。错误体统一为 { error, code }。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Email not verified. Verification code has been sent.",
+                  "code": "email_not_verified"
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            },
+            "headers": {}
+          },
+          "429": {
+            "description": "Too many requests - rate limit exceeded (e.g., verify/reset-password(send-code mode) limited to once per 30s per email)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error。错误体为 { error, code }：生产环境不回显内部错误详情（error 为面向用户的公网文案，如“登录失败，请稍后重试”；code 为机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "登录失败，请稍后重试",
+                  "code": "login_failed"
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v2/charts": {
+      "get": {
+        "summary": "获取谱面列表或详情",
+        "deprecated": false,
+        "description": "支持多种 action：list（获取列表），detail（获取详情），history（获取谱面历史事件，返回 data: [ { type, ts, actor_id, actor_name?, detail? } ]）。list/detail/history 响应均可能命中 Redis 与进程内短期缓存；上传、删除、审核投票、发布审批、管理员状态更新会主动失效对应的列表/详情/历史缓存。history 响应的远端缓存 TTL 约 300 秒。",
+        "tags": [
+          "谱面 (Charts)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。list=获取列表，detail=获取详情，history=获取谱面审核/投票/上架记录（需要 id，返回 events 数组）。注意：读取结果可能被缓存；相关谱面发生上传、删除、审核投票、发布审批或管理员状态更新后，服务端会失效关联缓存。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "list",
+                "detail",
+                "history",
+                "like"
+              ],
+              "default": "list"
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "谱面ID（action=detail/history 时必填；删除时必填）",
+            "required": false,
+            "example": "chart1",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "排序方式（action=list时可选）",
+            "required": false,
+            "example": "newest",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "newest",
+                "oldest"
+              ],
+              "default": "newest"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "页码（action=list时可选）",
+            "required": false,
+            "example": 1,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页数量（action=list时可选）",
+            "required": false,
+            "example": 20,
+            "schema": {
+              "type": "integer",
+              "default": 20
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Filter by status. Note: for anonymous users only 'approved' is returned unless admin/reviewer or uploader",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "approved",
+                "pending",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "搜索关键词（服务端模糊匹配 title / artist / charter / uploader）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "published",
+            "in": "query",
+            "description": "是否上架筛选: 1/true 或 0/false",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploader_id",
+            "in": "query",
+            "description": "Filter by uploader ID (optional)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功。action=list 时 data 为下述对象数组（列表项仅含 meta_url，不含 extra_url/assets_manifest）；action=detail 时 data 为单个谱面对象（见 Chart schema），在列表字段之外额外包含 extra_url(string|null)、assets_manifest(数组)、file_url(可空)、like_count、is_liked、uploader_avatar 等。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "artist": {
+                            "type": "string"
+                          },
+                          "charter": {
+                            "type": "string"
+                          },
+                          "difficulty": {
+                            "type": "string"
+                          },
+                          "level": {
+                            "type": "string"
+                          },
+                          "bpm": {
+                            "type": "string"
+                          },
+                          "cover_url": {
+                            "type": "string"
+                          },
+                          "chart_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "meta_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "谱面团包 meta.json 的独立公开 URL。列表项仅返回本字段；extra_url / assets_manifest 仅在 detail 中返回。存量迁移前的谱面可能为 null。"
+                          },
+                          "audio_url": {
+                            "type": "string"
+                          },
+                          "allow_ai_learning": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "是否允许 AI 学习使用该谱面（默认 false）"
+                          },
+                          "created_at": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "uploader_id": {
+                            "type": "integer"
+                          },
+                          "uploader_name": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title",
+                          "artist",
+                          "charter",
+                          "difficulty",
+                          "level",
+                          "bpm",
+                          "cover_url",
+                          "chart_url",
+                          "meta_url",
+                          "audio_url",
+                          "allow_ai_learning",
+                          "created_at",
+                          "status",
+                          "uploader_id",
+                          "uploader_name"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                },
+                "example": {
+                  "data": [
+                    {
+                      "id": 3,
+                      "title": "エゴイスト",
+                      "artist": "大沼パセリ feat. flower",
+                      "charter": "LPI -\"EGOIST\"-",
+                      "difficulty": "Cloudburst",
+                      "level": "11.5",
+                      "bpm": "180",
+                      "cover_url": "https://file.starsriverorg.cn/charts/1765342698163-image.png",
+                      "chart_url": "https://file.starsriverorg.cn/charts/1765342698163-chart.json",
+                      "meta_url": "https://file.starsriverorg.cn/charts/pkg_1765342698163/meta.json",
+                      "audio_url": "https://file.starsriverorg.cn/charts/1765342696394-audio.mp3",
+                      "allow_ai_learning": false,
+                      "created_at": "2025-12-10T04:58:22.476Z",
+                      "status": "approved",
+                      "uploader_id": 2,
+                      "uploader_name": "SeRazon_test"
+                    },
+                    {
+                      "id": 2,
+                      "title": "エゴイスト",
+                      "artist": "大沼パセリ feat. flower",
+                      "charter": "LPI -\"EGOIST\"-",
+                      "difficulty": "Cloudburst",
+                      "level": "11.5",
+                      "bpm": "180",
+                      "cover_url": "https://file.starsriverorg.cn/charts/1765295953923-image.png",
+                      "chart_url": null,
+                      "meta_url": "https://file.starsriverorg.cn/charts/recovered/2/meta.json",
+                      "audio_url": "https://file.starsriverorg.cn/charts/1765295948409-audio.mp3",
+                      "allow_ai_learning": false,
+                      "created_at": "2025-12-09T15:59:22.170Z",
+                      "status": "approved",
+                      "uploader_id": 1,
+                      "uploader_name": "SeRazon"
+                    }
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "example": {
+                    "message": "参数不合法"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "谱面不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "example": {
+                    "message": "谱面不存在"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": []
+      },
+      "delete": {
+        "summary": "删除谱面",
+        "deprecated": false,
+        "description": "删除指定谱面。成功删除后，服务端会失效谱面列表缓存和该谱面的详情缓存，避免后续 GET /charts?action=list/detail 返回已删除谱面的旧数据。",
+        "tags": [
+          "谱面 (Charts)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete",
+                "like"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "谱面ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "删除谱面 (兼容旧客户端，使用 POST 代替 DELETE)",
+        "deprecated": false,
+        "description": "兼容旧客户端的删除入口（语义同 DELETE /charts?action=delete&id=...）。成功删除后会失效谱面列表缓存和该谱面的详情缓存。",
+        "tags": [
+          "谱面 (Charts)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete",
+                "like"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "谱面ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/scores": {
+      "get": {
+        "summary": "获取成绩",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "成绩 (Scores)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "recent",
+                "leaderboard",
+                "user"
+              ]
+            }
+          },
+          {
+            "name": "chartId",
+            "in": "query",
+            "description": "谱面ID (action=leaderboard时必填)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "description": "用户ID (action=user时必填)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "summary": "上传成绩",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "成绩 (Scores)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "upload"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "chartId": {
+                    "type": "string"
+                  },
+                  "score": {
+                    "type": "integer"
+                  },
+                  "acc": {
+                    "type": "number",
+                    "format": "float"
+                  }
+                },
+                "required": [
+                  "chartId",
+                  "score",
+                  "acc"
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "成绩上传成功",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/records": {
+      "get": {
+        "summary": "获取游玩记录",
+        "deprecated": false,
+        "description": "action=getsong：按 chartId 获取单个谱面的游玩记录（按 score 从高到低）；action=getall：分页获取全部游玩记录（按创建时间从新到旧）。除 download 外均需要 JWT 鉴权。chartId 为纯数字时按谱面 ID 匹配，否则按谱面哈希（chart_hash）匹配。返回 { data: { items, total } }；每条记录包含 props（客户端写入的 MilRecord::Properties，服务端原样返回）、file_url（本地 RSA 私钥解密后的明文记录文件）、file_hash（file_url 对应文件的 SHA-512 十六进制摘要，供下载后校验）与 create_time（Unix 时间戳，秒，含小数）。action=download 为兼容用的下载入口：记录本身已存为明文，通常直接访问 file_url 即可；若存储对象仍是加密态，该入口会用本地 RSA 私钥现场解密后返回明文并回写存储。列表结果最多缓存 60 秒，因此新上传的记录可能延后最多 60 秒才出现在列表中。",
+        "tags": [
+          "游玩记录 (Records)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。getsong=按谱面获取（需要 chartId），getall=获取全部记录，download=下载记录文件（需要 id，明文已存时 302 重定向到文件）。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "getsong",
+                "getall",
+                "download"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "记录 ID（action=download 时必填）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "chartId",
+            "in": "query",
+            "description": "谱面 ID（action=getsong 时必填）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "页码，从 1 开始，默认 1。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页条数，默认 20，最大 100。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Record"
+                          }
+                        },
+                        "total": {
+                          "type": "integer",
+                          "description": "符合条件的记录总数（不受分页影响）"
+                        }
+                      },
+                      "required": [
+                        "items",
+                        "total"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "302": {
+            "description": "Found - 重定向到明文记录文件（action=download，记录已为明文时）",
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少 action、chartId 或 id）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized - 缺少或无效的 JWT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "记录不存在（action=download）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "上传游玩记录",
+        "deprecated": false,
+        "description": "action=upload。请求体为客户端用公钥加密后的原始二进制（Content-Type: application/octet-stream，无任何表单包装）；服务端用本地 RSA 私钥解密，校验 ASAR 结构（meta / hit-objects / input-trace）并将后两者 zstd 解压，全部通过后才写库，避免无效输入留下残留对象或行。解密后的明文记录存入 R2 并作为 file_url 返回，file_hash 为该明文文件的 SHA-512。任何校验失败（无法解密、结构缺失、解压失败）均返回 422「未通过检验，可疑伪造内容」。每个「用户 × 谱面」在云端最多保留 4 条：按 score 从高到低、created_at 从新到旧排序，超出部分及其 R2 对象会被自动删除；若请求既未带 chartId、记录 meta 中也没有 chart_hash，则无法定位谱面，此时跳过裁剪（不会误删该用户其他谱面的记录）。",
+        "tags": [
+          "游玩记录 (Records)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型，固定为 upload。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "upload"
+              ]
+            }
+          },
+          {
+            "name": "chartId",
+            "in": "query",
+            "description": "谱面 ID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "请求体即加密游玩记录的原始二进制（Content-Type: application/octet-stream），无任何表单/JSON 包装。",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "客户端加密后的游玩记录字节流（加密的 ASAR）"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "上传成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "description": "新记录 ID"
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（请求体为空或读取失败）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized - 缺少或无效的 JWT",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "422": {
+            "description": "未通过检验，可疑伪造内容",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/resource_packs": {
+      "get": {
+        "summary": "获取资源包列表/详情或下载资源包",
+        "deprecated": false,
+        "description": "action=list：分页获取资源包，返回 { data: { items, total } }，items 中 meta 为 MiluneResourcePack::MetaData（.mrp 服务端解析结果），file_url 为资源包文件地址；sort 可选 popular（默认，下载量降序）/ time-newest（最新上传）/ time-oldest（最早上传），q 为服务端模糊匹配（name / author / description）。action=detail：按 id 获取单个资源包。action=download：302 重定向到资源包文件并使下载计数 +1。默认情况下仅返回 approved；admin/reviewer/moderator 可通过 status=pending 或 all 查看非 approved 资源包。列表结果最多缓存 60 秒，新上传或审核后的变化可能延后最多 60 秒才可见（详情在下载后会立即失效刷新）。",
+        "tags": [
+          "资源包 (Resource Packs)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。list=获取资源包列表，detail=获取详情（需要 id），download=下载资源包文件（需要 id，302 重定向并增加下载计数）。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "list",
+                "detail",
+                "download"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "资源包 ID（action=detail/download 时必填）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "排序方式（action=list 时可选）。popular=下载量降序（默认）；time-newest=最新上传；time-oldest=最早上传。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "popular",
+                "time-newest",
+                "time-oldest"
+              ],
+              "default": "popular"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "页码（action=list 时可选），从 1 开始，默认 1。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页条数（action=list 时可选），默认 20，最大 100。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "搜索关键词（action=list 时可选）。服务端对 name / author / description 进行模糊匹配（ILIKE，大小写不敏感）。",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "按状态过滤（action=list 时可选）。默认仅返回 approved；仅 admin/reviewer/moderator 可请求 pending 或 all 以查看非 approved 资源包。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "approved",
+                "pending",
+                "all"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "description": "action=list",
+                          "properties": {
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/components/schemas/ResourcePack"
+                              }
+                            },
+                            "total": {
+                              "type": "integer",
+                              "description": "符合条件的资源包总数（不受分页影响）"
+                            }
+                          },
+                          "required": [
+                            "items",
+                            "total"
+                          ]
+                        },
+                        {
+                          "$ref": "#/components/schemas/ResourcePack",
+                          "description": "action=detail"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "302": {
+            "description": "Found - 重定向到资源包文件（action=download）",
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（例如缺少 id）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden - 非 approved 资源包且无权限下载",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "资源包不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "summary": "上传资源包或审核资源包",
+        "deprecated": false,
+        "description": "action=upload 上传 .mrp 资源包（multipart/form-data）：服务端校验 MRP0 魔数并解析 MetaData（名称/描述/版本/作者/许可证/其他信息/创建与更新时间），所有信息以服务端解析结果为准入库（表单字段不再参与），上传后默认 status='pending'，需等待审核，返回 { data: { id } }；action=review 审核资源包（application/json），需 admin/reviewer/moderator 权限。",
+        "tags": [
+          "资源包 (Resource Packs)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。upload=上传资源包，review=审核资源包。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "upload",
+                "review"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "action=upload 时为 multipart/form-data，仅需 file 字段（.mrp 文件，需以 MRP0 魔数开头；信息全部由服务端解析 MetaData 获得）；action=review 时为 application/json（id 与 status）。",
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": ".mrp 资源包文件（自定义二进制格式，MRP0 魔数）"
+                  }
+                },
+                "required": [
+                  "file"
+                ]
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "integer",
+                    "description": "要审核的资源包 ID"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "status"
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "成功（upload 返回 { data: { id } }，review 返回 { data: { id } }）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少文件、缺少 id/status 或 status 取值非法）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden - 需要 admin/reviewer/moderator 权限",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "资源包不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v2/user": {
+      "get": {
+        "summary": "获取用户信息或用户列表",
+        "deprecated": false,
+        "description": "获取用户资料/列表/关注关系等信息。说明：登录、注册、邮箱验证激活、找回密码等账号认证流程在 `/auth` 接口中（通过 `action` 区分）。",
+        "tags": [
+          "用户 (User)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型。detail=获取单个用户，get=同detail（兼容），list=获取用户列表。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "detail",
+                "get",
+                "list",
+                "followers",
+                "following",
+                "me"
+              ],
+              "default": "detail"
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "用户ID（action=detail/get时必填）",
+            "required": false,
+            "example": "1",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "页码（action=list 或 followers/following 时可选）",
+            "required": false,
+            "example": 1,
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页数量（action=list时可选）",
+            "required": false,
+            "example": 20,
+            "schema": {
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "username": {
+                          "type": "string"
+                        },
+                        "email": {
+                          "type": "string"
+                        },
+                        "avatar_url": {
+                          "type": "string"
+                        },
+                        "bio": {
+                          "type": "string"
+                        },
+                        "role": {
+                          "type": "string"
+                        },
+                        "milkloud_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "username",
+                        "email",
+                        "avatar_url",
+                        "bio",
+                        "role",
+                        "created_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                },
+                "example": {
+                  "data": {
+                    "id": 1,
+                    "username": "SeRazon",
+                    "email": "serazon@qq.com",
+                    "avatar_url": "https://file.starsriverorg.cn/avatar-1-1765264885233-810f9fade1bf105e5d53c5675398139d_1741278760725.png",
+                    "bio": "meow",
+                    "role": "admin",
+                    "created_at": "2025-12-09T05:38:48.004Z"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "example": {
+                    "message": "参数不合法"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "用户不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "example": {
+                    "message": "用户不存在"
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "summary": "用户操作 (某些操作需管理员权限，例如修改其他用户)",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "用户 (User)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "update",
+                "change-password",
+                "follow",
+                "me"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "username": {
+                        "type": "string"
+                      },
+                      "bio": {
+                        "type": "string"
+                      },
+                      "avatar_url": {
+                        "type": "string"
+                      },
+                      "milkloud_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "绑定或解绑 (null) Milkloud 账号"
+                      }
+                    },
+                    "description": "更新用户信息 (action=update) — 更新当前用户信息；管理员可通过 ?id=<userId> 更新其他用户信息。认证方式支持通过 Authorization 头（Bearer <token>）或名为 `token` 的 cookie；当 header 中的 token 为 `null`/`undefined` 或空时会回退使用 cookie。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "oldPassword": {
+                        "type": "string"
+                      },
+                      "newPassword": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "oldPassword",
+                      "newPassword"
+                    ],
+                    "description": "修改密码 (action=change-password) — 修改当前用户密码；管理员可以通过 ?id=<userId> 修改其他用户密码（管理员无需提供 oldPassword）。认证方式支持通过 Authorization 头（Bearer <token>）或名为 `token` 的 cookie；当 header 中的 token 为 `null`/`undefined` 或空时会回退使用 cookie。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string"
+                      },
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "follow",
+                          "unfollow"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "userId",
+                      "action"
+                    ],
+                    "description": "关注/取消关注 (action=follow)"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden - admin required for some actions",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/admin": {
+      "get": {
+        "summary": "管理员查询",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "管理员 (Admin)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stats",
+                "users",
+                "charts"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {}
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "users": {
+                          "type": "integer"
+                        },
+                        "charts": {
+                          "type": "integer"
+                        },
+                        "creations": {
+                          "type": "integer"
+                        },
+                        "downloads": {
+                          "type": "integer"
+                        }
+                      },
+                      "example": {
+                        "users": 100,
+                        "charts": 250,
+                        "creations": 20,
+                        "downloads": 80
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "管理员更新",
+        "deprecated": false,
+        "description": "管理员更新资源。action=charts 用于更新谱面状态；状态变更成功后会失效谱面列表缓存和对应谱面详情缓存。",
+        "tags": [
+          "管理员 (Admin)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "users",
+                "charts"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string"
+                      },
+                      "role": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string"
+                      }
+                    },
+                    "description": "更新用户 (action=users)"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "chartId": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string"
+                      }
+                    },
+                    "description": "更新谱面 (action=charts)"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/content": {
+      "get": {
+        "summary": "获取内容",
+        "deprecated": false,
+        "description": "获取公告、团队、创作或下载内容。type=announcements 列表会使用 Redis 与进程内短期缓存；若检测到空列表缓存，会忽略并回源数据库刷新，避免临时空缓存导致公告列表异常为空。",
+        "tags": [
+          "内容 (Content)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "announcements",
+                "team",
+                "creations",
+                "downloads",
+                "comments"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "slug",
+            "in": "query",
+            "description": "",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "description": "作者筛选 (type=creations时)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "评论目标类型 (type=comments 时), e.g., 'creation'",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "targetId",
+            "in": "query",
+            "description": "评论目标对象 ID (type=comments 时)",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "JWT Bearer Token for most uploads, or 'Bearer <ADMIN_SECRET>' for type=file (admin secret)",
+            "required": false,
+            "example": "",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "description": "Announcement (list view)",
+                            "properties": {
+                              "id": {
+                                "type": "integer"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "slug": {
+                                "type": "string"
+                              },
+                              "created_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "tag": {
+                                "type": "string"
+                              },
+                              "cover_url": {
+                                "type": "string"
+                              },
+                              "tag_color": {
+                                "type": "string"
+                              },
+                              "excerpt": {
+                                "type": "string",
+                                "description": "First 200 characters of content"
+                              }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "Generic content item (creations/team/downloads)",
+                            "properties": {
+                              "id": {
+                                "type": "integer"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "author": {
+                                "type": "string"
+                              },
+                              "cover_url": {
+                                "type": "string"
+                              },
+                              "image_url": {
+                                "type": "string",
+                                "description": "主图片/立绘 URL（可选）"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": []
+      },
+      "post": {
+        "summary": "创建内容",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "内容 (Content)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "announcements",
+                "team",
+                "creations",
+                "downloads",
+                "comments"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "创建成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "更新内容",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "内容 (Content)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "team",
+                "comments"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "删除内容",
+        "deprecated": false,
+        "description": "",
+        "tags": [
+          "内容 (Content)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "announcements",
+                "team",
+                "downloads",
+                "comments"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功",
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/studio": {
+      "get": {
+        "summary": "Studio 管理: 获取审核队列（支持待审核 / 上架申请 / 已通过 / 已上架 / 已拒绝等）",
+        "deprecated": false,
+        "description": "action=queue 将返回统一队列（默认 filter=pending_queue）。支持额外 query 参数 filter（pending_queue|pending|publish_requests|approved|published|rejected_review|rejected_publish）、page、limit、q（搜索）。注意：队列结果会被短期缓存（默认 TTL ~5 秒），在投票/审批/上架申请后会立即失效。返回条目会包含 `cover_url` 与 `chart_url`（若有），对于上架申请条目还会包含 `request_id`（PublishRequests 表主键）。若设置 `FILE_CDN_DOMAIN`，URL 会在响应时自动替换为 CDN 域名。",
+        "tags": [
+          "谱面 (Charts)",
+          "管理员 (Admin)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "publish-requests",
+                "queue"
+              ]
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "队列子集过滤（pending_queue|pending|publish_requests|approved|published|rejected_review|rejected_publish）",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending_queue",
+                "pending",
+                "publish_requests",
+                "approved",
+                "published",
+                "rejected_review",
+                "rejected_publish"
+              ]
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "搜索关键词（title / artist / uploader）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "cover_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "chart_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "uploader_id": {
+                            "type": "integer"
+                          },
+                          "uploader_name": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "review",
+                              "publish_request",
+                              "approved",
+                              "published",
+                              "rejected_review",
+                              "rejected_publish"
+                            ]
+                          },
+                          "request_id": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "requested_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Studio 操作: 投票/申请上架/处理上架",
+        "deprecated": false,
+        "description": "action=vote (body: chartId, vote=approve|reject), action=request-publish (body: chartId), action=approve-publish (body: requestId, approve=true|false)。投票或发布审批成功后，服务端会失效对应谱面的列表/详情/历史缓存，并刷新 Studio 队列缓存。",
+        "tags": [
+          "谱面 (Charts)",
+          "管理员 (Admin)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "vote",
+                "request-publish",
+                "approve-publish"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/upload": {
+      "get": {
+        "summary": "上传文件 / 头像代理 (File Upload / Avatar Proxy)",
+        "deprecated": false,
+        "description": "上传相关操作（multipart/form-data，字段名 file）：type=avatar 上传头像并返回 { url }；type=evidence 上传工单证据（图片或 PDF，≤5MB）；type=chart-zip 上传谱面包（服务端解包后逐文件写入 R2，并生成 assets_manifest）；type=chart 上传裸谱面文件；type=file 需要 ADMIN_SECRET 或管理员/reviewer 权限。注意：服务端不提供 presigned URL，客户端请直接上传到本接口。action=avatar 时代理返回用户头像（示例: /api/v2/upload?action=avatar&userId=123）。",
+        "tags": [
+          "上传 (Upload)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "type=presign 时表示请求 presigned 上传地址",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "evidence"
+              ]
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "action=avatar 时代理并返回用户头像（示例: /api/v2/upload?action=avatar&userId=123）",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "avatar"
+              ]
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "description": "期望写入的文件名（会作为 Key 的后缀）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "contentType",
+            "in": "query",
+            "description": "将要上传的文件的 Content-Type（用于生成签名）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "JWT Bearer Token for admin/reviewer or 'Bearer <ADMIN_SECRET>'",
+            "required": true,
+            "example": "",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功返回 presigned URL 信息",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "description": "Presigned PUT URL"
+                    },
+                    "key": {
+                      "type": "string",
+                      "description": "存储在 R2 中的对象 Key"
+                    },
+                    "publicUrl": {
+                      "type": "string",
+                      "description": "可以直接访问的公开 URL"
+                    }
+                  },
+                  "required": [
+                    "url",
+                    "key",
+                    "publicUrl"
+                  ]
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "文件上传",
+        "deprecated": false,
+        "description": "上传文件、头像或谱面。谱面上传成功后，服务端会失效相关缓存。type=chart-zip：服务端在内存中解包 zip，逐文件上传到 R2 包前缀 charts/{packageId}/... —— meta.json 始终上传；若存在 extra.json，其本体以及它引用的文件都会上传；zip 内其余资源全部保留（零丢失）。服务端**不再**保存/生成原始整包 zip，也不再写 file_url；资源清单写入 assets_manifest。成功响应为 { message, id, packageId, warning? }（zip 内缺 meta.json 时带 warning）。",
+        "tags": [
+          "上传 (Upload)"
+        ],
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "description": "上传类型。注意：type=file 使用管理密钥（ADMIN_SECRET）而不是 JWT Bearer Token。",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "avatar",
+                "file",
+                "chart-zip",
+                "chart",
+                "evidence"
+              ]
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "description": "文件名 (type=file时)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "example": ""
+                  },
+                  "title": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "artist": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "charter": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "difficulty": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "level": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "bpm": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "offset": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "description": {
+                    "type": "string",
+                    "example": ""
+                  },
+                  "allow_ai_learning": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "是否允许 AI 学习使用该谱面（默认 false，接受 true/'true'/1）"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "上传成功。type=chart-zip 返回谱面团包结果 { message, id, packageId, warning? }；type=avatar / type=file 返回 { url }（公开访问地址）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "description": "公开访问地址（type=avatar / type=file）"
+                    },
+                    "message": {
+                      "type": "string",
+                      "example": "Upload successful"
+                    },
+                    "id": {
+                      "type": "integer",
+                      "description": "新建谱面的 ID（type=chart-zip）"
+                    },
+                    "packageId": {
+                      "type": "string",
+                      "description": "本次谱面团包的包 ID，R2 对象前缀为 charts/{packageId}/...（type=chart-zip）"
+                    },
+                    "warning": {
+                      "type": "string",
+                      "description": "可选警告（type=chart-zip 且 zip 内缺 meta.json 时出现，提示 chart/audio/cover 按类型推断、可能需要回填）"
+                    }
+                  }
+                },
+                "example": {
+                  "message": "Upload successful",
+                  "id": 42,
+                  "packageId": "1765342698163-ab12cd",
+                  "warning": "meta.json not found in zip; chart/audio/cover resolved by type. A backfill may be needed."
+                }
+              }
+            },
+            "headers": {}
+          },
+          "201": {
+            "description": "Created (e.g., simple chart upload)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "chartId": {
+                      "type": "integer"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "401": {
+            "description": "Unauthorized",
+            "headers": {}
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/convert-zip": {
+      "get": {
+        "summary": "获取谱面元数据（不再服务端打包 zip）",
+        "deprecated": false,
+        "description": "返回谱面相关元数据：chart/audio/cover URL、meta.json / extra.json URL 等，供客户端自行拉取资源。服务端**不再**打包返回 zip：传 download=1 或 format=zip 一律返回 403（服务端打包已禁用）。chartUrl 现以 Charts.chart_url 为准（不再使用废弃的 file_url）。可通过 inlineCover=1 临时请求内联图片（会增加响应时间，默认关闭）。",
+        "tags": [
+          "工具 (Utils)"
+        ],
+        "parameters": [
+          {
+            "name": "chartId",
+            "in": "query",
+            "description": "谱面ID",
+            "required": true,
+            "example": "2",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "谱面来源",
+            "required": false,
+            "example": "local",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "phizone",
+                "local"
+              ]
+            }
+          },
+          {
+            "name": "inlineCover",
+            "in": "query",
+            "description": "可选：1 则返回内联 cover base64（默认关闭，可能导致响应变慢）",
+            "required": false,
+            "example": "0",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeChartJson",
+            "in": "query",
+            "description": "可选：1 则返回 chart JSON（默认关闭；不会做 RPE→Milracle 转换，可能显著增加延迟）。注意：本端采用 stale-while-revalidate 策略，如果命中缓存且缓存较旧（可配置），服务器会异步刷新缓存以降低尾延迟。",
+            "required": false,
+            "example": "0",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "description": "已废弃且禁用：传 1 不再返回服务端打包的 zip，一律返回 403。请改为使用默认元数据响应，在客户端自行组装/下载资源。",
+            "required": false,
+            "example": "0",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "已废弃且禁用：传 zip 与 download=1 等价，一律返回 403。",
+            "required": false,
+            "example": "json",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功返回谱面元数据（JSON）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "chartUrl": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "谱面 JSON 源文件 URL（本地谱面取 Charts.chart_url；不再使用废弃的 file_url）"
+                        },
+                        "chartJson": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "可选：内联 chart JSON 字符串（仅 includeChartJson=1 时返回，通常省略以避免大 payload）"
+                        },
+                        "audioUrl": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "coverUrl": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "coverData": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "可选：data URI 格式的 base64 图像（例如 data:image/png;base64,...）。默认关闭（`inlineCover=1` 可开启），内联可能显著增加响应时间并减低吞吐量。"
+                        },
+                        "metaUrl": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "谱面团包 meta.json 的独立公开 URL。本地谱面取 Charts.meta_url；PhiZone 源与无 meta.json 的存量谱面为 null。"
+                        },
+                        "extraUrl": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "谱面团包 extra.json 的独立公开 URL。本地谱面取 Charts.extra_url；PhiZone 源为 null。"
+                        },
+                        "title": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "isZip": {
+                          "type": "boolean",
+                          "description": "chartUrl 是否为 .zip（按 chart_url 后缀判断）"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {}
+          },
+          "400": {
+            "description": "Bad Request (missing parameters)",
+            "headers": {}
+          },
+          "403": {
+            "description": "服务器端打包下载已禁用。download=1 / format=zip 一律返回 403，错误体为 { error }。请使用默认元数据响应，在客户端自行组装/下载资源。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Server-side download is disabled. Use metadata endpoint (default) and assemble on client."
+                }
+              }
+            },
+            "headers": {}
+          },
+          "404": {
+            "description": "Not Found (chart not found)",
+            "headers": {}
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "headers": {}
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/v2/tickets": {
+      "get": {
+        "summary": "工单: 列表 / 详情 / 统计",
+        "deprecated": false,
+        "description": "按 action 分发：list（工单列表；scope=mine 默认仅自己的，scope=all 仅 admin/reviewer/moderator）、detail（工单详情 + 消息流；内部备注仅版主可见；超过一年无版主动作的工单在此惰性自动关闭）、stats（各状态计数，仅版主及以上）。",
+        "tags": [
+          "工单 (Tickets)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型",
+            "required": true,
+            "example": "list",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "list",
+                "detail",
+                "stats"
+              ]
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "list 的作用域",
+            "required": false,
+            "example": "mine",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "mine",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "list 的状态过滤",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open",
+                "in_progress",
+                "resolved",
+                "rejected",
+                "auto_closed"
+              ]
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "list 的类型过滤",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "report_user",
+                "report_chart",
+                "report_resource_pack",
+                "general"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "description": "detail 的工单 ID",
+            "required": false,
+            "example": "1",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "页码（默认 1）",
+            "required": false,
+            "example": "1",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页数量（默认 20，上限 200）",
+            "required": false,
+            "example": "20",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "list: { data: [...], page, limit, total }；detail: { data: { ticket, messages, can_manage } }；stats: { data: { open, in_progress, resolved, rejected, auto_closed } }"
+          },
+          "401": {
+            "description": "未登录"
+          },
+          "403": {
+            "description": "无权访问（scope=all 需要版主及以上；详情仅本人或版主及以上）"
+          },
+          "404": {
+            "description": "工单不存在"
+          }
+        }
+      },
+      "post": {
+        "summary": "工单: 创建 / 回复 / 认领 / 结案 / 驳回",
+        "deprecated": false,
+        "description": "按 action 分发：create（提交举报或通用工单；举报需 targetType+targetId，通用工单需 subject）、reply（回复；internal=true 为内部备注，仅版主及以上，且视为\"响应\"并把 open 推进为 in_progress）、claim（认领）、resolve / reject（结案 / 驳回，可带 note）。同一举报人对同一目标在未关闭时不可重复提交（409 duplicate_report）；每用户每天最多创建 10 条（429 rate_limited）；已结束的工单不可回复/认领（409 ticket_closed）。",
+        "tags": [
+          "工单 (Tickets)"
+        ],
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "description": "操作类型",
+            "required": true,
+            "example": "create",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "create",
+                "reply",
+                "claim",
+                "resolve",
+                "reject"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "description": "create 必填：report_user / report_chart / report_resource_pack / general",
+                    "enum": [
+                      "report_user",
+                      "report_chart",
+                      "report_resource_pack",
+                      "general"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "原因分类（可选）"
+                  },
+                  "targetType": {
+                    "type": "string",
+                    "description": "举报对象类型：user / chart / resource_pack",
+                    "enum": [
+                      "user",
+                      "chart",
+                      "resource_pack"
+                    ]
+                  },
+                  "targetId": {
+                    "type": "integer",
+                    "description": "举报对象 ID"
+                  },
+                  "subject": {
+                    "type": "string",
+                    "description": "标题（general 必填；举报可省略，服务端自动生成）"
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "详细描述（必填，≤5000 字）"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "证据 URL 列表（来自 upload?type=evidence）"
+                  },
+                  "id": {
+                    "type": "integer",
+                    "description": "reply / claim / resolve / reject 必填：工单 ID"
+                  },
+                  "internal": {
+                    "type": "boolean",
+                    "description": "reply 时是否作为内部备注（仅版主及以上）"
+                  },
+                  "note": {
+                    "type": "string",
+                    "description": "resolve / reject 的结论（可选）"
+                  }
+                },
+                "required": [
+                  "action",
+                  "content"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "claim / resolve / reject 成功：{ message, data }"
+          },
+          "201": {
+            "description": "create / reply 成功：create 返回 { message, data: { id, type, status, created_at } }"
+          },
+          "400": {
+            "description": "参数不合法（invalid_request / invalid_type / invalid_target）"
+          },
+          "401": {
+            "description": "未登录"
+          },
+          "403": {
+            "description": "无权操作"
+          },
+          "404": {
+            "description": "工单或举报对象不存在"
+          },
+          "409": {
+            "description": "duplicate_report / ticket_closed"
+          },
+          "429": {
+            "description": "rate_limited（每天最多 10 条）"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {},
+  "components": {
+    "schemas": {
+      "User": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "avatar_url": {
+            "type": "string"
+          },
+          "bio": {
+            "type": "string"
+          },
+          "followers_count": {
+            "type": "integer"
+          },
+          "following_count": {
+            "type": "integer"
+          },
+          "is_following": {
+            "type": "boolean"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "admin",
+              "moderator",
+              "reviewer"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "Account status: 'active', 'pending', 'suspended', 'banned'",
+            "enum": [
+              "active",
+              "pending",
+              "suspended",
+              "banned"
+            ]
+          },
+          "milkloud_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "已绑定的 Milkloud 账号唯一标识 (sub)"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Chart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "artist": {
+            "type": "string"
+          },
+          "charter": {
+            "type": "string"
+          },
+          "difficulty": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "bpm": {
+            "type": "string"
+          },
+          "cover_url": {
+            "type": "string"
+          },
+          "chart_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "谱面 chart.json 文件地址（供播放器使用）。convert-zip 等下游一律以本列为准，不再使用废弃的 file_url。"
+          },
+          "meta_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "谱面团包 meta.json 的独立公开 URL。新上传谱面指向 charts/{packageId}/meta.json；迁移 29 回填的存量谱面指向 charts/recovered/{id}/meta.json；无 meta.json 时可能为 null。"
+          },
+          "extra_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "谱面团包 extra.json 的独立公开 URL（zip 内含 extra.json 时才有）。存量谱面恒为 null（迁移 29 不回填）。"
+          },
+          "assets_manifest": {
+            "type": "array",
+            "description": "包内全部资源清单（detail 才返回，list 不含）。每项描述 R2 包前缀 charts/{packageId}/... 下的一个对象；服务端在存储层为 JSON 字符串，返回时已解析为数组。",
+            "items": {
+              "$ref": "#/components/schemas/ChartAsset"
+            }
+          },
+          "allow_ai_learning": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否允许 AI 学习使用该谱面（默认 false）"
+          },
+          "file_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "已废弃字段。新上传谱面不再保存/生成原始整包 zip，本列为 NULL；仅早期历史数据可能保留旧的整包 zip 或与 chart_url 相同的 json 地址。新客户端应使用 chart_url / meta_url / extra_url / assets_manifest。"
+          },
+          "audio_url": {
+            "type": "string"
+          },
+          "uploader_id": {
+            "type": "integer"
+          },
+          "uploader_name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ChartAsset": {
+        "type": "object",
+        "description": "谱面团包内的单个资源对象（assets_manifest 数组项）。",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "zip 内相对路径"
+          },
+          "key": {
+            "type": "string",
+            "description": "R2 对象 Key（charts/{packageId}/...）"
+          },
+          "url": {
+            "type": "string",
+            "description": "可直接访问的公开 URL（已按 CDN 配置重写）"
+          },
+          "size": {
+            "type": "integer",
+            "description": "文件字节数"
+          },
+          "contentType": {
+            "type": "string",
+            "description": "根据扩展名推断的 Content-Type"
+          },
+          "referenced": {
+            "type": "boolean",
+            "description": "可选：该资源被 extra.json 引用时为 true"
+          }
+        },
+        "required": [
+          "path",
+          "key",
+          "url",
+          "size",
+          "contentType"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "description": "统一错误响应体。error 为面向用户的文案；code 为机器可读错误码。生产环境不回显内部错误详情。",
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "错误描述（生产为公共安全文案；非生产可能回显内部 message）"
+          },
+          "code": {
+            "type": "string",
+            "description": "机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed / email_not_verified"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Score": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "chart_id": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer"
+          },
+          "acc": {
+            "type": "number",
+            "format": "float"
+          },
+          "rank": {
+            "type": "string",
+            "enum": [
+              "F",
+              "C",
+              "B",
+              "A",
+              "S",
+              "SS",
+              "M"
+            ]
+          },
+          "reality": {
+            "type": "number",
+            "format": "float"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Record": {
+        "type": "object",
+        "description": "游玩记录（MilRecord）",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "记录 ID"
+          },
+          "props": {
+            "$ref": "#/components/schemas/RecordProperties"
+          },
+          "file_url": {
+            "type": "string",
+            "description": "明文记录文件地址（服务端用本地 RSA 私钥解密后存储，客户端无需持有私钥即可回放）"
+          },
+          "file_hash": {
+            "type": "string",
+            "description": "file_url 对应文件的 SHA-512 十六进制摘要，供客户端下载后校验"
+          },
+          "create_time": {
+            "type": "number",
+            "format": "double",
+            "description": "创建时间，Unix 时间戳（秒，含小数）"
+          }
+        },
+        "required": [
+          "id",
+          "props",
+          "file_url",
+          "file_hash",
+          "create_time"
+        ]
+      },
+      "ResourcePack": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "资源包 ID"
+          },
+          "meta": {
+            "type": "object",
+            "description": "MiluneResourcePack::MetaData，由服务端解析 .mrp 获得",
+            "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "license": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "otherInformation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createTime": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "创建时间，Unix 毫秒；0 表示未设置"
+              },
+              "updateTime": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "更新时间，Unix 毫秒；0 表示未设置"
+              }
+            }
+          },
+          "file_url": {
+            "type": "string",
+            "description": "资源包文件地址（.mrp）"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ],
+            "description": "附加字段：网站审核界面使用，客户端可忽略"
+          },
+          "download_count": {
+            "type": "integer",
+            "description": "附加字段：下载次数，客户端可忽略"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "附加字段：上传时间，客户端可忽略"
+          }
+        },
+        "required": [
+          "id",
+          "meta",
+          "file_url"
+        ]
+      },
+      "RecordProperties": {
+        "type": "object",
+        "description": "MilRecord::Properties，即客户端写入记录 ASAR 中的 meta JSON。服务端原样存储并原样返回，不增删、不重命名字段；下面列出的是服务端已知并会使用的字段，客户端写入的其余字段（additionalProperties）同样会透传。迁移 27 之前上传的记录没有原始 JSON，服务端会用下列同名字段从数据库列重建。",
+        "properties": {
+          "username": {
+            "type": "string",
+            "description": "玩家名"
+          },
+          "user_id": {
+            "type": "string",
+            "description": "客户端侧玩家 ID（服务端存于 game_user_id 列）"
+          },
+          "online_id": {
+            "type": "string",
+            "description": "在线账号 ID（未登录时可为空）"
+          },
+          "chart_hash": {
+            "type": "string",
+            "description": "谱面哈希，服务端据此关联谱面"
+          },
+          "chart_env": {
+            "type": "string",
+            "description": "谱面环境标识"
+          },
+          "game_version": {
+            "type": "string",
+            "description": "客户端版本"
+          },
+          "modifiers": {
+            "type": "string",
+            "description": "游玩修饰符（如倍速等）"
+          },
+          "grade": {
+            "type": "string",
+            "description": "评级"
+          },
+          "score": {
+            "type": "number",
+            "description": "分数"
+          },
+          "score_accuracy": {
+            "type": "number",
+            "description": "准度"
+          },
+          "score_exact_count": {
+            "type": "integer",
+            "description": "Exact 判定数"
+          },
+          "score_perfect_count": {
+            "type": "integer",
+            "description": "Perfect 判定数"
+          },
+          "score_great_count": {
+            "type": "integer",
+            "description": "Great 判定数"
+          },
+          "score_good_count": {
+            "type": "integer",
+            "description": "Good 判定数"
+          },
+          "score_bad_count": {
+            "type": "integer",
+            "description": "Bad 判定数"
+          },
+          "score_miss_count": {
+            "type": "integer",
+            "description": "Miss 判定数"
+          },
+          "score_fracture_exact_count": {
+            "type": "integer",
+            "description": "Fracture Exact 判定数"
+          },
+          "score_fracture_miss_count": {
+            "type": "integer",
+            "description": "Fracture Miss 判定数"
+          },
+          "played_at": {
+            "type": "string",
+            "description": "游玩时间（客户端侧时间串）"
+          },
+          "extra_info": {
+            "type": "string",
+            "description": "附加信息，对象等非字符串内容会被序列化为 JSON 字符串"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "responses": {},
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://api.xhsr.org.cn",
+      "description": "生产环境（Vercel Node 24，香港区域 hkg1）"
+    }
+  ],
+  "security": []
+}

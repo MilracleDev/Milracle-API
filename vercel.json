@@ -1,0 +1,19 @@
+{
+  "outputDirectory": "public",
+  "regions": ["hkg1"],
+  "functions": {
+    "api/v2/**": {
+      "maxDuration": 30
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/v2/admin",
+      "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/v2/tickets",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}
