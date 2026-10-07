@@ -1963,9 +1963,9 @@
         "operationId": "resourcePacksGet"
       },
       "post": {
-        "summary": "上传资源包或审核资源包",
+        "summary": "上传资源包 / 分资源上传（.mrp init/finalize）/ 审核资源包",
         "deprecated": false,
-        "description": "action=upload 上传 .mrp 资源包（multipart/form-data）：服务端校验 MRP0 魔数并解析 MetaData（名称/描述/版本/作者/许可证/其他信息/创建与更新时间），所有信息以服务端解析结果为准入库（表单字段不再参与），上传后默认 status='pending'，需等待审核，返回 { data: { id } }；action=review 审核资源包（application/json），需 admin/reviewer/moderator 权限。",
+        "description": "资源包上传与审核，action 四选一：\n1) upload：multipart 提交 file=.mrp，服务端校验 MRP0 魔数并解析 MetaData（名称/描述/版本/作者/许可证/其他信息/时间），入库以服务端解析结果为准（表单字段不参与），默认 status='pending' 待审核，返回 { data: { id } }。\n2) init：JSON 提交 { resources, meta? }，生成 packageId（rp-{timestamp}-{hex12}）与 staging Key（resource-packs/staging/{packageId}/{name}）；size ≥ 3.5MB 的大文件签发 presigned PUT URL（有效期 10 分钟），小文件标记 inline=true；返回 { packageId, prefix, resources, metaFields, expiresAt }。\n3) finalize：multipart 提交 packageId、resources（JSON 字符串，与 init 返回一致）及 inline 文件（字段名 inline_<base64url(name)>），并提交 MetaData 表单字段（name/description/version/author/license/other_information）；服务端重组 MRP0 后重新解析校验（最终权威），归档到 R2（resource-packs/{now}-{userId}-{name}.mrp）并清理 staging，入库 status='pending'，返回 { data: { id } }。\n4) review：JSON 提交 id 与 status，需 admin/reviewer/moderator 权限。",
         "tags": [
           "资源包 (Resource Packs)"
         ],
@@ -1973,19 +1973,21 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。upload=上传资源包，review=审核资源包。",
+            "description": "操作类型。upload=上传资源包，init=分资源上传初始化，finalize=分资源上传完成，review=审核资源包。",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
                 "upload",
+                "init",
+                "finalize",
                 "review"
               ]
             }
           }
         ],
         "requestBody": {
-          "description": "action=upload 时为 multipart/form-data，仅需 file 字段（.mrp 文件，需以 MRP0 魔数开头；信息全部由服务端解析 MetaData 获得）；action=review 时为 application/json（id 与 status）。",
+          "description": "action=upload=multipart（file=.mrp，须以 MRP0 魔数开头，信息全部由服务端解析）；action=finalize=multipart（packageId、resources JSON、inline_<base64url(name)> 文件及 MetaData 表单字段）；action=init=application/json（resources 资源清单与可选 meta）；action=review=application/json（id 与 status）。",
           "content": {
             "multipart/form-data": {
               "schema": {
@@ -1994,34 +1996,81 @@
                   "file": {
                     "type": "string",
                     "format": "binary",
-                    "description": ".mrp 资源包文件（自定义二进制格式，MRP0 魔数）"
+                    "description": ".mrp 资源包文件（action=upload 必填，自定义二进制格式，MRP0 魔数）"
+                  },
+                  "packageId": {
+                    "type": "string",
+                    "description": "分资源上传包 ID（action=finalize 必填，由 init 返回，格式 rp-{timestamp}-{hex12}）"
+                  },
+                  "resources": {
+                    "type": "string",
+                    "description": "资源清单 JSON 字符串（action=finalize 必填，与 init 返回的 resources 一致）"
+                  },
+                  "inline_<base64url(name)>": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "内联资源文件（action=finalize 且资源项 inline=true 必填；字段名为 inline_ 加 base64url 编码的资源名）"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "资源包 name（action=finalize；最终以服务端重解析 MetaData 为准）"
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "资源包 description（action=finalize；最终以服务端重解析 MetaData 为准）"
+                  },
+                  "version": {
+                    "type": "string",
+                    "description": "资源包 version（action=finalize；最终以服务端重解析 MetaData 为准）"
+                  },
+                  "author": {
+                    "type": "string",
+                    "description": "资源包 author（action=finalize；最终以服务端重解析 MetaData 为准）"
+                  },
+                  "license": {
+                    "type": "string",
+                    "description": "资源包 license（action=finalize；最终以服务端重解析 MetaData 为准）"
+                  },
+                  "other_information": {
+                    "type": "string",
+                    "description": "其他信息（action=finalize；对应 MetaData 的 otherInformation）"
                   }
-                },
-                "required": [
-                  "file"
-                ]
+                }
               }
             },
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "action=init 提交 resources/meta；action=review 提交 id/status。",
                 "properties": {
                   "id": {
                     "type": "integer",
-                    "description": "要审核的资源包 ID"
+                    "description": "要审核的资源包 ID（action=review）"
                   },
                   "status": {
                     "type": "string",
                     "enum": [
                       "approved",
                       "rejected"
-                    ]
+                    ],
+                    "description": "审核结果（action=review）"
+                  },
+                  "resources": {
+                    "type": "array",
+                    "description": "包内资源清单（1~200 项，action=init）",
+                    "items": {
+                      "$ref": "#/components/schemas/UploadResourceInit"
+                    }
+                  },
+                  "meta": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/ResourcePackMeta"
+                      }
+                    ],
+                    "description": "可选；MetaData 初始值，服务端回显到响应 metaFields（action=init）"
                   }
-                },
-                "required": [
-                  "id",
-                  "status"
-                ]
+                }
               }
             }
           },
@@ -2029,14 +2078,16 @@
         },
         "responses": {
           "200": {
-            "description": "成功。upload 返回 { data: { id } }；review 返回 { data: { id } }。",
+            "description": "成功。upload/finalize/review 返回 { data: { id } }；init 返回 { packageId, prefix, resources, metaFields, expiresAt }。",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "description": "action=upload/finalize/review 返回 data；action=init 返回 packageId/prefix/resources/metaFields/expiresAt。",
                   "properties": {
                     "data": {
                       "type": "object",
+                      "description": "资源包 ID 载体（action=upload/finalize 新建；action=review 为被审核包）",
                       "properties": {
                         "id": {
                           "type": "integer"
@@ -2045,11 +2096,35 @@
                       "required": [
                         "id"
                       ]
+                    },
+                    "packageId": {
+                      "type": "string",
+                      "description": "分资源上传包 ID（格式 rp-{timestamp}-{hex12}），staging 前缀 resource-packs/staging/{packageId}（action=init）"
+                    },
+                    "prefix": {
+                      "type": "string",
+                      "description": "R2 staging 对象前缀 resource-packs/staging/{packageId}（action=init）"
+                    },
+                    "resources": {
+                      "type": "array",
+                      "description": "资源清单（action=init）",
+                      "items": {
+                        "$ref": "#/components/schemas/UploadResourceItem"
+                      }
+                    },
+                    "metaFields": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/ResourcePackMeta"
+                        }
+                      ],
+                      "description": "客户端应在 finalize 时提交的 MetaData 字段（action=init，由请求 meta 回显，未提供为空字符串）"
+                    },
+                    "expiresAt": {
+                      "type": "integer",
+                      "description": "presigned URL 过期时间戳（Unix 毫秒），有效期 10 分钟（action=init）"
                     }
-                  },
-                  "required": [
-                    "data"
-                  ]
+                  }
                 }
               }
             },
@@ -3750,9 +3825,9 @@
         "operationId": "uploadGet"
       },
       "post": {
-        "summary": "文件上传",
+        "summary": "文件上传（含 chart-zip 分资源上传 init/finalize）",
         "deprecated": false,
-        "description": "上传文件、头像或谱面。谱面上传成功后，服务端会失效相关缓存。type=chart-zip：服务端在内存中解包 zip，逐文件上传到 R2 包前缀 charts/{packageId}/... —— meta.json 始终上传；若存在 extra.json，其本体以及它引用的文件都会上传；zip 内其余资源全部保留（零丢失）。服务端**不再**保存/生成原始整包 zip，也不再写 file_url；资源清单写入 assets_manifest。成功响应为 { message, id, packageId, warning? }（zip 内缺 meta.json 时带 warning）。",
+        "description": "上传文件、头像、谱面，或执行 chart-zip 分资源上传（init/finalize）。谱面上传成功后服务端会失效相关缓存。\ntype=chart-zip 三种模式：\n1) 整包直传（不传 action）：multipart 提交 file=.zip，服务端解包逐文件上传到 charts/{packageId}/...，meta.json 始终上传，extra.json 及其引用文件一并上传，其余资源零丢失；不再保存原始整包 zip、不写 file_url，资源清单写入 assets_manifest；返回 { message, id, packageId, warning? }（缺 meta.json 时带 warning）。\n2) action=init：JSON 提交 { resources }，服务端生成 packageId 与 R2 key（charts/{packageId}/{path}）；size ≥ 3.5MB 的大文件签发 presigned PUT URL（有效期 10 分钟），小文件标记 inline=true；返回 { packageId, prefix, resources, expiresAt }。\n3) action=finalize：multipart 提交 packageId、resources（JSON 字符串，与 init 返回一致，服务端校验 path/key/size/inline 防篡改）及 inline 文件（字段名 inline_<base64url(path)>）；服务端拉回直传资源并解析入库，返回 { message, id, packageId, warning? }。\ntype=avatar / chart / evidence / file 为整包 multipart 直传（type=file 需 ADMIN_SECRET 或管理员/reviewer 权限）。",
         "tags": [
           "上传 (Upload)"
         ],
@@ -3774,6 +3849,19 @@
             }
           },
           {
+            "name": "action",
+            "in": "query",
+            "description": "分资源上传操作（仅 type=chart-zip 时使用）。init=初始化上传包（JSON body 提交资源清单，返回 presigned URL 与 inline 标记）；finalize=完成上传（multipart 提交 packageId/resources/inline 文件并入库）。缺省时为整包直传。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "init",
+                "finalize"
+              ]
+            }
+          },
+          {
             "name": "filename",
             "in": "query",
             "description": "文件名 (type=file时)",
@@ -3784,6 +3872,7 @@
           }
         ],
         "requestBody": {
+          "description": "type=chart-zip：无 action=整包直传（multipart file=.zip）；action=init=application/json（resources 清单）；action=finalize=multipart（packageId、resources JSON、inline_<base64url(path)> 文件及谱面元数据字段）。type=avatar 上传头像；type=chart 上传裸谱面；type=evidence 上传工单证据（图片或 PDF，≤5MB）；type=file 需 ADMIN_SECRET 或管理员/reviewer 权限。",
           "content": {
             "multipart/form-data": {
               "schema": {
@@ -3792,7 +3881,21 @@
                   "file": {
                     "type": "string",
                     "format": "binary",
-                    "example": ""
+                    "example": "",
+                    "description": "整包上传的文件本体（action=finalize 时无需）"
+                  },
+                  "packageId": {
+                    "type": "string",
+                    "description": "分资源上传包 ID（action=finalize 必填，由 init 返回）"
+                  },
+                  "resources": {
+                    "type": "string",
+                    "description": "资源清单 JSON 字符串（action=finalize 必填，与 init 返回的 resources 一致）"
+                  },
+                  "inline_<base64url(path)>": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "内联资源文件（action=finalize 且资源项 inline=true 时必填；字段名为 inline_ 加 base64url 编码的包内路径，如 inline_bWV0YS5qc29u）"
                   },
                   "title": {
                     "type": "string",
@@ -3833,14 +3936,31 @@
                   }
                 }
               }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "action=init 请求体",
+                "properties": {
+                  "resources": {
+                    "type": "array",
+                    "description": "包内资源清单（1~200 项）",
+                    "items": {
+                      "$ref": "#/components/schemas/UploadResourceInit"
+                    }
+                  }
+                },
+                "required": [
+                  "resources"
+                ]
+              }
             }
           },
-          "required": true,
-          "description": "multipart/form-data，文件字段名为 file。type=chart-zip 时上传 .zip 谱面包；type=avatar 上传头像图片；type=chart 上传裸谱面文件；type=evidence 上传工单证据（图片或 PDF，≤5MB）；type=file 需 ADMIN_SECRET 或管理员/reviewer 权限。"
+          "required": true
         },
         "responses": {
           "200": {
-            "description": "上传成功。type=chart-zip 返回谱面团包结果 { message, id, packageId, warning? }；type=avatar / type=file 返回 { url }（公开访问地址）。",
+            "description": "上传成功。init 返回 { packageId, prefix, resources, expiresAt }；整包直传/finalize 返回 { message, id, packageId, warning? }；avatar/file 返回 { url }。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3860,11 +3980,26 @@
                     },
                     "packageId": {
                       "type": "string",
-                      "description": "本次谱面团包的包 ID，R2 对象前缀为 charts/{packageId}/...（type=chart-zip）"
+                      "description": "谱面团包包 ID，R2 前缀 charts/{packageId}/...（整包直传/finalize/init）"
                     },
                     "warning": {
                       "type": "string",
                       "description": "可选警告（type=chart-zip 且 zip 内缺 meta.json 时出现，提示 chart/audio/cover 按类型推断、可能需要回填）"
+                    },
+                    "prefix": {
+                      "type": "string",
+                      "description": "R2 对象前缀 charts/{packageId}（action=init）"
+                    },
+                    "resources": {
+                      "type": "array",
+                      "description": "资源清单（action=init）",
+                      "items": {
+                        "$ref": "#/components/schemas/UploadResourceItem"
+                      }
+                    },
+                    "expiresAt": {
+                      "type": "integer",
+                      "description": "presigned URL 过期时间戳（Unix 毫秒），有效期 10 分钟（action=init）"
                     }
                   }
                 },
@@ -4900,6 +5035,89 @@
           }
         },
         "additionalProperties": true
+      },
+      "UploadResourceItem": {
+        "type": "object",
+        "description": "分资源上传清单中的单个资源项（chart-zip 与 resource_packs 通用）。inline=true 表示小文件需在 finalize 阶段以 multipart 字段 inline_<base64url(path)> 直接提交；inline=false 时携带 presignedUrl 供客户端直传 R2。",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "包内相对路径（chart-zip）或资源文件名（resource_packs），已做安全化处理"
+          },
+          "key": {
+            "type": "string",
+            "description": "R2 对象 Key（chart-zip 为 charts/{packageId}/{path}；resource_packs 为 staging 前缀下的 Key）"
+          },
+          "size": {
+            "type": "integer",
+            "description": "文件大小（字节）"
+          },
+          "contentType": {
+            "type": "string",
+            "description": "Content-Type（客户端未提供时由服务端推断；resource_packs 缺省为 application/octet-stream）"
+          },
+          "inline": {
+            "type": "boolean",
+            "description": "是否以内联方式上传（true=finalize 时 multipart 提交；false=使用 presignedUrl 直传）"
+          },
+          "presignedUrl": {
+            "type": "string",
+            "description": "Presigned PUT URL（inline=false 时出现），有效期 10 分钟，Content-Type 已锁定在签名中"
+          }
+        },
+        "required": [
+          "path",
+          "key",
+          "size",
+          "contentType",
+          "inline"
+        ]
+      },
+      "UploadResourceInit": {
+        "type": "object",
+        "description": "init 请求中的单个资源项（chart-zip 与 resource_packs 通用）",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "包内相对路径（chart-zip）或资源文件名（resource_packs）"
+          },
+          "size": {
+            "type": "integer",
+            "description": "文件大小（字节）"
+          },
+          "contentType": {
+            "type": "string",
+            "description": "可选；未提供时由服务端推断（chart-zip 按扩展名；resource_packs 缺省 application/octet-stream）"
+          }
+        },
+        "required": [
+          "path",
+          "size"
+        ]
+      },
+      "ResourcePackMeta": {
+        "type": "object",
+        "description": "资源包 MetaData 字段（camelCase 版本，供 init 请求 meta 与 init 响应 metaFields 复用；finalize multipart 表单使用 snake_case other_information）",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "license": {
+            "type": "string"
+          },
+          "otherInformation": {
+            "type": "string"
+          }
+        }
       }
     },
     "responses": {},

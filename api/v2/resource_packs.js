@@ -1,12 +1,13 @@
 import { sql } from '@vercel/postgres';
-import { DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl } from '../_utils/r2.js';
+import { DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl, getPresignedPutUrl } from '../_utils/r2.js';
 import { verifyToken } from '../_utils/auth.js';
-import { parseMrpMeta } from '../_utils/mrp.js';
+import { parseMrpMeta, writeMrpPackage } from '../_utils/mrp.js';
 import redis from '../_utils/redis.js';
 import formidable from 'formidable';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { applyCors } from '../_utils/http.js';
 
 /* eslint-env node */
@@ -17,6 +18,32 @@ export const config = {
 };
 
 const PRIVILEGED_ROLES = ['admin', 'reviewer', 'moderator'];
+
+// —— 分资源上传（.mrp init/finalize）公共常量与 helper ——
+// Vercel 平台请求体上限 4.5MB；阈值取 3.5MB 与谱面包一致。
+const RP_BIG_FILE_THRESHOLD = 3.5 * 1024 * 1024;
+const MAX_PACKAGE_RESOURCES = 200;
+const RP_PACKAGE_ID_RE = /^rp-\d+-[a-f0-9]{12}$/;
+
+// DataArea 块 key 白名单校验：禁绝对路径 / .. 穿越 / 空路径（与 zip 规则一致）。
+const sanitizeResourcePath = (name) => {
+  if (!name || typeof name !== 'string') return null;
+  const normalized = name.replace(/\\/g, '/');
+  if (normalized.startsWith('/')) return null;
+  if (/^[A-Za-z]:/.test(normalized)) return null;
+  const parts = normalized.split('/');
+  if (parts.some((p) => p === '..')) return null;
+  const clean = parts.filter((p) => p !== '.' && p !== '').join('/');
+  if (!clean) return null;
+  return clean;
+};
+
+// multipart 文件字段名 = `inline_` + base64url(UTF-8 path)，与 upload.js 一致。
+const inlineFieldName = (safePath) => 'inline_' + Buffer.from(safePath, 'utf8').toString('base64url');
+const inlineFieldPath = (fieldName) => {
+  if (!fieldName || typeof fieldName !== 'string' || !fieldName.startsWith('inline_')) return null;
+  try { return Buffer.from(fieldName.slice('inline_'.length), 'base64url').toString('utf8'); } catch { return null; }
+};
 
 // Cache TTLs (seconds). Uploads/reviews invalidate the namespace explicitly;
 // download counts may lag by at most one TTL.
@@ -266,6 +293,227 @@ export default async function handler(req, res) {
       return res.redirect(rewritePublicUrl(pack.file_url));
     } catch (error) {
       console.error('resource_packs:download error:', error);
+      return res.status(500).json({ error: process.env.NODE_ENV !== 'production' ? (error.message || String(error)) : 'Internal Server Error' });
+    }
+  }
+
+  if (req.method === 'POST' && action === 'init') {
+    let userId;
+    try {
+      userId = verifyToken(req).id;
+    } catch (e) {
+      return res.status(401).json({ error: 'Unauthorized: ' + e.message });
+    }
+
+    const body = req.body || {};
+    const resources = Array.isArray(body.resources) ? body.resources : null;
+    if (!resources || resources.length === 0) {
+      return res.status(400).json({ error: 'resources required' });
+    }
+    if (resources.length > MAX_PACKAGE_RESOURCES) {
+      return res.status(400).json({ error: `Too many resources (max ${MAX_PACKAGE_RESOURCES})` });
+    }
+
+    try {
+      const packageId = `rp-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      // staging 前缀与最终归档 key（resource-packs/{now}-{userId}-{name}.mrp）隔离。
+      const prefix = `resource-packs/staging/${packageId}`;
+      const out = [];
+      for (const r of resources) {
+        const safeName = sanitizeResourcePath(r && r.path);
+        if (!safeName) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
+        const size = Number(r.size);
+        if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid resource size for ${safeName}` });
+        const contentType = typeof r.contentType === 'string' && r.contentType ? r.contentType : 'application/octet-stream';
+        const key = `${prefix}/${safeName}`;
+        const inline = size < RP_BIG_FILE_THRESHOLD;
+        const item = { path: safeName, key, size, contentType, inline };
+        if (!inline) {
+          item.presignedUrl = await getPresignedPutUrl(key, contentType);
+        }
+        out.push(item);
+      }
+
+      const meta = body.meta && typeof body.meta === 'object' ? body.meta : {};
+      return res.status(200).json({
+        packageId,
+        prefix,
+        resources: out,
+        metaFields: {
+          name: String(meta.name || ''),
+          description: String(meta.description || ''),
+          version: String(meta.version || ''),
+          author: String(meta.author || ''),
+          license: String(meta.license || ''),
+          otherInformation: String(meta.otherInformation || ''),
+        },
+        expiresAt: Date.now() + 600000,
+      });
+    } catch (error) {
+      console.error('resource_packs:init error:', error);
+      return res.status(500).json({ error: process.env.NODE_ENV !== 'production' ? (error.message || String(error)) : 'Internal Server Error' });
+    }
+  }
+
+  if (req.method === 'POST' && action === 'finalize') {
+    let userId;
+    try {
+      userId = verifyToken(req).id;
+    } catch (e) {
+      return res.status(401).json({ error: 'Unauthorized: ' + e.message });
+    }
+
+    const form = formidable({ multiples: true });
+    let fields;
+    let files;
+    try {
+      [fields, files] = await form.parse(req);
+    } catch (e) {
+      return res.status(400).json({ error: 'Failed to parse upload: ' + (e && e.message ? e.message : e) });
+    }
+
+    const packageId = String(fields.packageId?.[0] || '');
+    if (!RP_PACKAGE_ID_RE.test(packageId)) {
+      return res.status(400).json({ error: 'Invalid packageId' });
+    }
+    const prefix = `resource-packs/staging/${packageId}`;
+
+    let resources = [];
+    try {
+      resources = JSON.parse(fields.resources?.[0] || '[]');
+    } catch {
+      return res.status(400).json({ error: 'Invalid resources payload' });
+    }
+    if (!Array.isArray(resources) || resources.length === 0 || resources.length > MAX_PACKAGE_RESOURCES) {
+      return res.status(400).json({ error: 'Invalid resources list' });
+    }
+
+    // Declared outside so the catch can clean up staging + the final object on failure.
+    let finalKey = null;
+    const stagingKeys = [];
+
+    try {
+      // 组装 DataArea 块：直传资源从 staging 拉回，inline 从 multipart 文件字段取。
+      const blocks = [];
+      for (const r of resources) {
+        const safeName = sanitizeResourcePath(r && r.path);
+        if (!safeName) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
+        const expectedKey = `${prefix}/${safeName}`;
+        if (String(r.key) !== expectedKey) {
+          return res.status(400).json({ error: `Key mismatch for ${safeName}` });
+        }
+        const size = Number(r.size);
+        if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid size for ${safeName}` });
+
+        if (r.inline === true) {
+          const fieldName = inlineFieldName(safeName);
+          const file = files[fieldName]?.[0];
+          if (!file) return res.status(400).json({ error: `Inline resource missing: ${safeName}` });
+          const data = fs.readFileSync(file.filepath);
+          if (data.length !== size) {
+            return res.status(400).json({ error: `Inline resource size mismatch for ${safeName}` });
+          }
+          blocks.push({ key: safeName, data });
+        } else {
+          let body;
+          try {
+            const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: expectedKey }));
+            body = Buffer.from(await obj.Body.transformToByteArray());
+          } catch (e) {
+            return res.status(400).json({ error: `Direct resource not found in storage: ${safeName}` });
+          }
+          if (body.length !== size) {
+            return res.status(400).json({ error: `Direct resource size mismatch for ${safeName}` });
+          }
+          stagingKeys.push(expectedKey);
+          blocks.push({ key: safeName, data: body });
+        }
+      }
+
+      const name = String(fields.name?.[0] || '');
+      if (!name) return res.status(400).json({ error: 'Resource pack name is required' });
+
+      // 重组 MRP0：MetaData 采用前端提交字段（最终权威校验 = 服务端重新 parse）。
+      const now = Date.now();
+      const buffer = writeMrpPackage({
+        meta: {
+          formatVersion: 1,
+          name,
+          description: String(fields.description?.[0] || ''),
+          version: String(fields.version?.[0] || ''),
+          author: String(fields.author?.[0] || ''),
+          license: String(fields.license?.[0] || ''),
+          otherInformation: String(fields.other_information?.[0] || ''),
+          createTime: now,
+          updateTime: now,
+        },
+        blocks,
+      });
+
+      let parsedMeta;
+      try {
+        parsedMeta = parseMrpMeta(buffer);
+      } catch (e) {
+        return res.status(500).json({ error: 'Failed to rebuild resource pack: ' + (e && e.message ? e.message : String(e)) });
+      }
+      if (!parsedMeta.name) return res.status(400).json({ error: 'Resource pack name is required' });
+
+      const createTime = parsedMeta.createTime > 0 ? parsedMeta.createTime : null;
+      const updateTime = parsedMeta.updateTime > 0 ? parsedMeta.updateTime : null;
+
+      // 归档文件名白名单：meta.name 安全化，禁路径片段。
+      const safeBase = String(parsedMeta.name).replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_').replace(/^\.+/, '').slice(0, 80) || 'pack';
+      finalKey = `resource-packs/${now}-${userId}-${safeBase}.mrp`;
+
+      await putObject({
+        Bucket: R2_BUCKET_NAME,
+        Key: finalKey,
+        Body: buffer,
+        ContentType: 'application/octet-stream',
+      });
+
+      const { rows } = await sql`
+        INSERT INTO ResourcePacks (
+          name, description, version, author, license, other_information,
+          create_time, update_time, file_url, uploader_id, status, download_count
+        )
+        VALUES (
+          ${parsedMeta.name}, ${toText(parsedMeta.description)}, ${toText(parsedMeta.version)}, ${toText(parsedMeta.author)}, ${toText(parsedMeta.license)}, ${toText(parsedMeta.otherInformation)},
+          ${createTime}, ${updateTime}, ${`${R2_PUBLIC_DOMAIN}/${finalKey}`}, ${userId}, 'pending', 0
+        )
+        RETURNING id
+      `;
+
+      // 成功后清理 staging 直传对象（best-effort，避免孤儿对象残留）。
+      for (const sk of stagingKeys) {
+        try {
+          await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET_NAME, Key: sk }));
+        } catch (e) {
+          console.warn('resource_packs:finalize failed to clean staging object', { key: sk, error: e && e.message ? e.message : e });
+        }
+      }
+
+      // New packs change every listing (including the pending queue).
+      try {
+        const cache = (await import('../_utils/cache.js')).default;
+        const localCache = (await import('../_utils/localCache.js')).default;
+        await cache.invalidatePattern(CACHE_NAMESPACE);
+        try { localCache.delPrefix('resource_packs:'); } catch { /* best-effort: ignore */ }
+      } catch (e) {
+        console.warn('resource_packs: cache invalidation failed', e && e.message ? e.message : e);
+      }
+
+      return res.status(200).json({ data: { id: rows[0].id } });
+    } catch (error) {
+      // Drop the final object if it was created but the transaction failed.
+      if (finalKey) {
+        try {
+          await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET_NAME, Key: finalKey }));
+        } catch (e) {
+          console.warn('resource_packs: failed to delete orphan final object', { key: finalKey, error: e && e.message ? e.message : e });
+        }
+      }
+      console.error('resource_packs:finalize error:', error);
       return res.status(500).json({ error: process.env.NODE_ENV !== 'production' ? (error.message || String(error)) : 'Internal Server Error' });
     }
   }

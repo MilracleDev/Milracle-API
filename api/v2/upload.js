@@ -1,7 +1,7 @@
 import { sql } from '@vercel/postgres';
 import redis from '../_utils/redis.js';
 import { DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
-import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl } from '../_utils/r2.js';
+import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl, getPresignedPutUrl } from '../_utils/r2.js';
 import { verifyToken } from '../_utils/auth.js';
 import jwt from 'jsonwebtoken';
 import { JWT_SECRET } from '../_utils/config.js';
@@ -11,7 +11,7 @@ import crypto from 'crypto';
 import AdmZip from 'adm-zip';
 import path from 'path';
 import { invalidateChartCaches } from '../_utils/chartCache.js';
-import { makePackageId, processChartPackage } from '../_utils/chartPack.js';
+import { makePackageId, processChartPackage, sanitizeZipPath, contentTypeFor } from '../_utils/chartPack.js';
 import { applyCors } from '../_utils/http.js';
 
 /* eslint-env node */
@@ -19,6 +19,30 @@ export const config = {
   api: {
     bodyParser: false,
   },
+};
+
+// —— 分资源上传（chart-zip init/finalize）公共常量与 helper ——
+// Vercel 平台请求体上限 4.5MB；预留头部/元数据余量，阈值取 3.5MB。
+const CHART_BIG_FILE_THRESHOLD = 3.5 * 1024 * 1024;
+const MAX_PACKAGE_RESOURCES = 200;
+// makePackageId() = `${Date.now()}-${hex12}`（chartPack.js）
+const PACKAGE_ID_RE = /^\d+-[a-f0-9]{12}$/;
+
+// bodyParser 已关闭，JSON 请求手动读取（与 resource_packs.js 一致）。
+const readJsonBody = (req) => new Promise((resolve) => {
+  let body = '';
+  req.on('data', (chunk) => { body += chunk.toString(); });
+  req.on('end', () => {
+    try { resolve(body ? JSON.parse(body) : {}); } catch { resolve({}); }
+  });
+});
+
+// multipart 文件字段名 = `inline_` + base64url(UTF-8 path)。字符集 [A-Za-z0-9_-]，
+// 可安全作为字段名；服务端还原后与资源清单比对防篡改。
+const inlineFieldName = (safePath) => 'inline_' + Buffer.from(safePath, 'utf8').toString('base64url');
+const inlineFieldPath = (fieldName) => {
+  if (!fieldName || typeof fieldName !== 'string' || !fieldName.startsWith('inline_')) return null;
+  try { return Buffer.from(fieldName.slice('inline_'.length), 'base64url').toString('utf8'); } catch { return null; }
 };
 
 
@@ -363,6 +387,195 @@ export default async function handler(req, res) {
   }
 
   if (type === 'chart-zip') {
+
+    // —— 分资源上传：init（校验资源清单，大文件签发 presigned PUT URL，小文件标 inline） ——
+    if (action === 'init') {
+      try {
+        verifyToken(req);
+      } catch (error) {
+        return res.status(401).json({ error: 'Unauthorized: ' + error.message });
+      }
+
+      let body = {};
+      if (req.headers['content-type']?.includes('application/json')) {
+        body = await readJsonBody(req);
+      }
+      const resources = Array.isArray(body.resources) ? body.resources : null;
+      if (!resources || resources.length === 0) {
+        return res.status(400).json({ error: 'resources required' });
+      }
+      if (resources.length > MAX_PACKAGE_RESOURCES) {
+        return res.status(400).json({ error: `Too many resources (max ${MAX_PACKAGE_RESOURCES})` });
+      }
+
+      try {
+        const packageId = makePackageId();
+        const prefix = `charts/${packageId}`;
+        const out = [];
+        for (const r of resources) {
+          const safePath = sanitizeZipPath(r && r.path);
+          if (!safePath) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
+          const size = Number(r.size);
+          if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid resource size for ${safePath}` });
+          const contentType = typeof r.contentType === 'string' && r.contentType ? r.contentType : contentTypeFor(safePath);
+          const key = `${prefix}/${safePath}`;
+          const inline = size < CHART_BIG_FILE_THRESHOLD;
+          const item = { path: safePath, key, size, contentType, inline };
+          if (!inline) {
+            item.presignedUrl = await getPresignedPutUrl(key, contentType);
+          }
+          out.push(item);
+        }
+        return res.status(200).json({
+          packageId,
+          prefix,
+          resources: out,
+          expiresAt: Date.now() + 600000,
+        });
+      } catch (error) {
+        console.error(error);
+        return handleUploadError(res, req, error);
+      }
+    }
+
+    // —— 分资源上传：finalize（拉回直传资源 + 收 inline 文件，复用 chartPack 解析入库） ——
+    if (action === 'finalize') {
+      let uploaderId;
+      try {
+        uploaderId = verifyToken(req).id;
+      } catch (error) {
+        return res.status(401).json({ error: 'Unauthorized: ' + error.message });
+      }
+
+      const form = formidable({ multiples: true });
+      let fields;
+      let files;
+      try {
+        [fields, files] = await form.parse(req);
+      } catch (e) {
+        return res.status(400).json({ error: 'Failed to parse upload: ' + (e && e.message ? e.message : e) });
+      }
+
+      const packageId = String(fields.packageId?.[0] || '');
+      if (!PACKAGE_ID_RE.test(packageId)) {
+        return res.status(400).json({ error: 'Invalid packageId' });
+      }
+      const prefix = `charts/${packageId}`;
+
+      let resources = [];
+      try {
+        resources = JSON.parse(fields.resources?.[0] || '[]');
+      } catch {
+        return res.status(400).json({ error: 'Invalid resources payload' });
+      }
+      if (!Array.isArray(resources) || resources.length === 0 || resources.length > MAX_PACKAGE_RESOURCES) {
+        return res.status(400).json({ error: 'Invalid resources list' });
+      }
+
+      try {
+        // 组装 entries：直传资源从 R2 拉回（确认存在 + 取内容），inline 从 multipart 文件字段取。
+        const entries = [];
+        const directPaths = new Set();
+        for (const r of resources) {
+          const safePath = sanitizeZipPath(r && r.path);
+          if (!safePath) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
+          const expectedKey = `${prefix}/${safePath}`;
+          if (String(r.key) !== expectedKey) {
+            return res.status(400).json({ error: `Key mismatch for ${safePath}` });
+          }
+          const size = Number(r.size);
+          if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid size for ${safePath}` });
+
+          if (r.inline === true) {
+            const fieldName = inlineFieldName(safePath);
+            const file = files[fieldName]?.[0];
+            if (!file) return res.status(400).json({ error: `Inline resource missing: ${safePath}` });
+            const data = fs.readFileSync(file.filepath);
+            if (data.length !== size) {
+              return res.status(400).json({ error: `Inline resource size mismatch for ${safePath}` });
+            }
+            entries.push({ path: safePath, data });
+          } else {
+            let body;
+            try {
+              const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: expectedKey }));
+              body = Buffer.from(await obj.Body.transformToByteArray());
+            } catch (e) {
+              return res.status(400).json({ error: `Direct resource not found in storage: ${safePath}` });
+            }
+            if (body.length !== size) {
+              return res.status(400).json({ error: `Direct resource size mismatch for ${safePath}` });
+            }
+            directPaths.add(safePath);
+            entries.push({ path: safePath, data: body });
+          }
+        }
+
+        // 直传资源已在 R2（key 即最终 key），跳过重复上传；inline 资源在此上传。
+        const upload = async (key, body, contentType) => {
+          const rel = key.slice(prefix.length + 1);
+          if (directPaths.has(rel)) {
+            return rewritePublicUrl(`${R2_PUBLIC_DOMAIN}/${key}`);
+          }
+          await putObject({ Bucket: R2_BUCKET_NAME, Key: key, Body: body, ContentType: contentType });
+          return rewritePublicUrl(`${R2_PUBLIC_DOMAIN}/${key}`);
+        };
+
+        const pkg = await processChartPackage({ entries, packageId, upload });
+        if (!pkg.chartUrl) {
+          return res.status(400).json({ error: 'Chart file not found in package' });
+        }
+        for (const w of pkg.warnings) {
+          console.warn(`[chart-zip:finalize] ${w}`);
+        }
+
+        const v = fields.allow_ai_learning?.[0];
+        const allowAiLearning = v === true || v === 'true' || v === '1';
+
+        const { rows } = await sql`
+          INSERT INTO Charts (
+            title, artist, charter, difficulty, level, bpm, offset_val,
+            cover_url, chart_url, audio_url, uploader_id, status, description, allow_ai_learning,
+            meta_url, extra_url, assets_manifest
+          )
+          VALUES (
+            ${fields.title?.[0] || 'Untitled'},
+            ${fields.artist?.[0] || 'Unknown'},
+            ${fields.charter?.[0] || 'Unknown'},
+            ${fields.difficulty?.[0] || 'Easy'},
+            ${fields.level?.[0] || '1'},
+            ${fields.bpm?.[0] || null},
+            ${fields.offset?.[0] || 0},
+            ${pkg.coverUrl},
+            ${pkg.chartUrl},
+            ${pkg.audioUrl},
+            ${uploaderId},
+            'pending',
+            ${fields.description?.[0] || ''},
+            ${allowAiLearning},
+            ${pkg.metaUrl},
+            ${pkg.extraUrl},
+            ${JSON.stringify(pkg.manifest)}
+          )
+          RETURNING id
+        `;
+
+        try {
+          await invalidateChartCaches(rows[0].id);
+        } catch (cacheError) {
+          console.error('Cache invalidation error after chart finalize:', cacheError);
+        }
+
+        const responsePayload = { message: 'Upload successful', id: rows[0].id, packageId };
+        if (pkg.metaMissing) {
+          responsePayload.warning = 'meta.json not found in package; chart/audio/cover resolved by type. A backfill may be needed.';
+        }
+        return res.status(200).json(responsePayload);
+      } catch (error) {
+        console.error(error);
+        return handleUploadError(res, req, error);
+      }
+    }
 
     let uploaderId;
     try {

@@ -33,6 +33,19 @@ if (!process.env.R2_ACCOUNT_ID || !process.env.R2_ACCESS_KEY_ID || !process.env.
 export const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME;
 export const R2_PUBLIC_DOMAIN = process.env.R2_PUBLIC_DOMAIN;
 
+// Issue a time-limited presigned PUT URL so the browser can upload an object
+// directly to R2 without going through the Vercel function body (which is
+// capped at 4.5MB -> FUNCTION_PAYLOAD_TOO_LARGE). Default lifetime 10 minutes.
+// The ContentType is locked into the signature so the client cannot swap it.
+export async function getPresignedPutUrl(key, contentType, expiresIn = 600) {
+  const command = new PutObjectCommand({
+    Bucket: R2_BUCKET_NAME,
+    Key: key,
+    ContentType: contentType,
+  });
+  return getSignedUrl(r2, command, { expiresIn });
+}
+
 // Helper to upload to R2 with better error messages
 export async function putObject(params) {
   const { PutObjectCommand } = await import('@aws-sdk/client-s3');

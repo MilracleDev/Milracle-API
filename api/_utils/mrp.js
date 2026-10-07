@@ -134,3 +134,83 @@ export function readMrpDataBlock(buffer, key) {
   }
   return null;
 }
+
+// —— 写入侧（分资源上传 finalize 重组用）——
+
+class MrpWriter {
+  constructor() {
+    this.chunks = [];
+  }
+
+  writeBytes(bytes) {
+    this.chunks.push(Buffer.from(bytes));
+  }
+
+  writeUInt32(value) {
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32BE(value >>> 0);
+    this.writeBytes(buf);
+  }
+
+  writeUInt64(value) {
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(value));
+    this.writeBytes(buf);
+  }
+
+  writeInt64(value) {
+    const buf = Buffer.alloc(8);
+    buf.writeBigInt64BE(BigInt(value));
+    this.writeBytes(buf);
+  }
+
+  writeString(str) {
+    const raw = Buffer.from(String(str ?? ''), 'utf8');
+    this.writeUInt64(raw.length);
+    this.writeBytes(raw);
+  }
+
+  writeRawData(data) {
+    const raw = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
+    this.writeUInt64(raw.length);
+    this.writeBytes(raw);
+  }
+
+  toBuffer() {
+    return Buffer.concat(this.chunks);
+  }
+}
+
+// 将 MetaData + 资源块重组为一个完整 .mrp 文件（与 parseMrpMeta /
+// readMrpDataBlock 完全对称的布局）。用于前端解析包内资源后分资源上传、
+// 服务端 finalize 重新打包的链路。
+//
+// meta: { formatVersion?, name, description, version, author, license,
+//         otherInformation, createTime, updateTime }
+// blocks: Array<{ key: string, data: Buffer }>（DataArea 数据块，按提交顺序）
+export function writeMrpPackage({ meta = {}, blocks = [] } = {}) {
+  const writer = new MrpWriter();
+  writer.writeBytes(Buffer.from(MRP_MAGIC, 'ascii'));
+  writer.writeUInt32(meta.formatVersion || 1);
+  writer.writeString(meta.name);
+  writer.writeString(meta.description);
+  writer.writeString(meta.version);
+  writer.writeString(meta.author);
+  writer.writeString(meta.license);
+  writer.writeString(meta.otherInformation);
+  writer.writeInt64(meta.createTime || 0);
+  writer.writeInt64(meta.updateTime || 0);
+
+  // ReservedBlock: 4 String + 4 TimeStamp + 4 RawData（全部留空，与解析器跳过逻辑对应）
+  for (let i = 0; i < 4; i++) writer.writeString('');
+  for (let i = 0; i < 4; i++) writer.writeInt64(0);
+  for (let i = 0; i < 4; i++) writer.writeRawData(Buffer.alloc(0));
+
+  // DataArea
+  writer.writeUInt64(blocks.length);
+  for (const block of blocks) {
+    writer.writeString(block.key);
+    writer.writeRawData(block.data);
+  }
+  return writer.toBuffer();
+}
