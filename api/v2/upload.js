@@ -412,6 +412,10 @@ export default async function handler(req, res) {
         const packageId = makePackageId();
         const prefix = `charts/${packageId}`;
         const out = [];
+        // inline 总量预算：finalize 的 multipart 请求体必须整体 < Vercel 4.5MB，
+        // 故所有 inline 文件总字节数限制为 CHART_BIG_FILE_THRESHOLD；单文件超阈值
+        // 或剩余预算不足时强制转 presigned PUT 直传（key 不变）。
+        let inlineBudget = CHART_BIG_FILE_THRESHOLD;
         for (const r of resources) {
           const safePath = sanitizeZipPath(r && r.path);
           if (!safePath) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
@@ -419,7 +423,8 @@ export default async function handler(req, res) {
           if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid resource size for ${safePath}` });
           const contentType = typeof r.contentType === 'string' && r.contentType ? r.contentType : contentTypeFor(safePath);
           const key = `${prefix}/${safePath}`;
-          const inline = size < CHART_BIG_FILE_THRESHOLD;
+          const inline = size < CHART_BIG_FILE_THRESHOLD && size <= inlineBudget;
+          if (inline) inlineBudget -= size;
           const item = { path: safePath, key, size, contentType, inline };
           if (!inline) {
             item.presignedUrl = await getPresignedPutUrl(key, contentType);

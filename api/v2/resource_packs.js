@@ -319,6 +319,10 @@ export default async function handler(req, res) {
       // staging 前缀与最终归档 key（resource-packs/{now}-{userId}-{name}.mrp）隔离。
       const prefix = `resource-packs/staging/${packageId}`;
       const out = [];
+      // inline 总量预算：finalize 的 multipart 请求体必须整体 < Vercel 4.5MB，
+      // 故所有 inline 块总字节数限制为 RP_BIG_FILE_THRESHOLD；单块超阈值或剩余
+      // 预算不足时强制转 presigned PUT 直传（key 不变）。
+      let inlineBudget = RP_BIG_FILE_THRESHOLD;
       for (const r of resources) {
         const safeName = sanitizeResourcePath(r && r.path);
         if (!safeName) return res.status(400).json({ error: `Invalid resource path: ${r && r.path}` });
@@ -326,7 +330,8 @@ export default async function handler(req, res) {
         if (!Number.isFinite(size) || size < 0) return res.status(400).json({ error: `Invalid resource size for ${safeName}` });
         const contentType = typeof r.contentType === 'string' && r.contentType ? r.contentType : 'application/octet-stream';
         const key = `${prefix}/${safeName}`;
-        const inline = size < RP_BIG_FILE_THRESHOLD;
+        const inline = size < RP_BIG_FILE_THRESHOLD && size <= inlineBudget;
+        if (inline) inlineBudget -= size;
         const item = { path: safeName, key, size, contentType, inline };
         if (!inline) {
           item.presignedUrl = await getPresignedPutUrl(key, contentType);
