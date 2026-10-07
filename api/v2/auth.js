@@ -1203,11 +1203,12 @@ export default async function handler(req, res) {
         throw new Error('unsafe user column: ' + column);
       }
       try {
-        const { rows } = await sql`SELECT ${sql.raw(USER_FIELDS)} FROM Users WHERE ${sql.raw(column)} = ${value}`;
+        // 列名经白名单校验，直接拼接；值走 $1 参数化（@vercel/postgres 无 sql.raw，沿用 admin.js 的 sql.query 模式）
+        const { rows } = await sql.query(`SELECT ${USER_FIELDS} FROM Users WHERE ${column} = $1`, [value]);
         return rows[0] || null;
       } catch (err) {
         console.warn('[auth:github-callback] full user select failed, falling back to narrower fields:', err && err.message ? err.message : err);
-        const { rows } = await sql`SELECT ${sql.raw(USER_FIELDS_FALLBACK)} FROM Users WHERE ${sql.raw(column)} = ${value}`;
+        const { rows } = await sql.query(`SELECT ${USER_FIELDS_FALLBACK} FROM Users WHERE ${column} = $1`, [value]);
         return rows[0] || null;
       }
     };
@@ -1233,7 +1234,7 @@ export default async function handler(req, res) {
         const { rows: updated } = await sql`
           UPDATE Users SET github_id = ${githubId}, github_username = ${githubLoginName}
           WHERE id = ${me.id}
-          RETURNING ${sql.raw(USER_FIELDS)}
+          RETURNING id, username, email, avatar_url, bio, role, status, milkloud_id, github_id, github_username, created_at
         `;
         const user = updated[0];
         rewriteUrlsInObject(user);
@@ -1290,7 +1291,7 @@ export default async function handler(req, res) {
         const { rows: createdRows } = await sql`
           INSERT INTO Users (email, username, password_hash, status, github_id, github_username)
           VALUES (${ghUser.email}, ${username}, ${passwordHash}, 'active', ${githubId}, ${githubLoginName})
-          RETURNING ${sql.raw(USER_FIELDS)}
+          RETURNING id, username, email, avatar_url, bio, role, status, milkloud_id, github_id, github_username, created_at
         `;
         account = createdRows[0];
         createdNew = true;

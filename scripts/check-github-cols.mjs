@@ -1,0 +1,14 @@
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+dotenv.config();
+const localEnvPath = path.resolve(process.cwd(), '.env.local');
+if (fs.existsSync(localEnvPath)) dotenv.config({ path: localEnvPath, override: true });
+console.log('POSTGRES_URL set:', !!process.env.POSTGRES_URL, '| DATABASE_URL set:', !!process.env.DATABASE_URL);
+if (!process.env.POSTGRES_URL && process.env.DATABASE_URL) process.env.POSTGRES_URL = process.env.DATABASE_URL;
+const { sql } = await import('@vercel/postgres');
+const { rows } = await sql`SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name IN ('github_id','github_username')`;
+console.log('existing cols:', JSON.stringify(rows));
+const { rows: mig } = await sql`SELECT name FROM Migrations WHERE name LIKE '%github%'`;
+console.log('github migrations applied:', JSON.stringify(mig));
+process.exit(0);
