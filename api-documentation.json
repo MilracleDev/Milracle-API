@@ -456,7 +456,7 @@
       "get": {
         "summary": "获取谱面列表或详情",
         "deprecated": false,
-        "description": "支持多种 action：list（获取列表），detail（获取详情），moderate（管理操作：隐藏 hide / 拒绝 reject / 恢复 restore / 重新审核 re-review，需 admin/reviewer/moderator，上传者不可操作），history（获取谱面历史事件，返回 data: [ { type, ts, actor_id, actor_name?, detail? } ]；type='audit' 为管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。list/detail/history 响应均可能命中 Redis 与进程内短期缓存；上传、删除、审核投票、发布审批、管理员状态更新会主动失效对应的列表/详情/历史缓存。history 响应的远端缓存 TTL 约 300 秒。",
+        "description": "支持多种 action：list（获取列表），detail（获取详情），history（获取谱面历史事件，返回 data: [ { type, ts, actor_id, actor_name?, detail? } ]；type='audit' 为管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。moderate / like 仅 POST / DELETE 支持，GET 不支持。list/detail/history 响应均可能命中 Redis 与进程内短期缓存；上传、删除、审核投票、发布审批、管理员状态更新会主动失效对应的列表/详情/历史缓存。history 响应的远端缓存 TTL 约 300 秒。",
         "tags": [
           "谱面 (Charts)"
         ],
@@ -464,16 +464,14 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。list=获取列表，detail=获取详情，moderate=管理操作（隐藏 hide / 拒绝 reject / 恢复 restore / 重新审核 re-review，需 admin/reviewer/moderator，上传者不可操作），history=获取谱面审核/投票/上架/审计记录（需要 id，返回 events 数组，含 type='audit' 管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。注意：读取结果可能被缓存；相关谱面发生上传、删除、审核投票、发布审批或管理员状态更新后，服务端会失效关联缓存。",
+            "description": "操作类型（GET 支持 list / detail / history；moderate / like 请使用 POST / DELETE）。list=获取列表，detail=获取详情，history=获取谱面审核/投票/上架/审计记录（需要 id，返回 events 数组，含 type='audit' 管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。注意：读取结果可能被缓存；相关谱面发生上传、删除、审核投票、发布审批或管理员状态更新后，服务端会失效关联缓存。",
             "required": false,
             "schema": {
               "type": "string",
               "enum": [
                 "list",
                 "detail",
-                "moderate",
-                "history",
-                "like"
+                "history"
               ],
               "default": "list"
             }
@@ -569,15 +567,18 @@
         ],
         "responses": {
           "200": {
-            "description": "成功。action=list 时 data 为下述对象数组（列表项仅含 meta_url，不含 extra_url/assets_manifest）；action=detail 时 data 为单个谱面对象（见 Chart schema），在列表字段之外额外包含 extra_url(string|null)、assets_manifest(数组)、file_url(可空)、like_count、is_liked、uploader_avatar 等。",
+            "description": "成功。action=list 时 data 为下述对象数组（列表行含 meta_url、extra_url(null)、assets_manifest([])）；action=detail 时 data 为单个谱面详情对象（Chart 字段 + detail 专属字段：file_url、description、play_count、like_count、published、offset_val、uploader_avatar、is_liked）；action=history 时 data 为事件行数组。",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
                     "data": {
-                      "type": "array",
-                      "items": {
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "description": "action=list 返回谱面列表行",
+                          "items": {
                         "type": "object",
                         "properties": {
                           "id": {
@@ -615,7 +616,21 @@
                               "string",
                               "null"
                             ],
-                            "description": "谱面团包 meta.json 的独立公开 URL。列表项仅返回本字段；extra_url / assets_manifest 仅在 detail 中返回。存量迁移前的谱面可能为 null。"
+                            "description": "谱面团包 meta.json 的独立公开 URL。存量迁移前的谱面可能为 null。"
+                          },
+                          "extra_url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "谱面团包 extra.json 的独立公开 URL（zip 内含 extra.json 时才有）。list 行通常为 null。"
+                          },
+                          "assets_manifest": {
+                            "type": "array",
+                            "description": "包内全部资源清单（list 行通常为空数组，detail 才有完整内容）。",
+                            "items": {
+                              "$ref": "#/components/schemas/ChartAsset"
+                            }
                           },
                           "audio_url": {
                             "type": "string"
@@ -657,6 +672,54 @@
                           "uploader_name"
                         ]
                       }
+                    },
+                        {
+                          "type": "object",
+                          "description": "action=detail 返回单个谱面详情对象（Chart 字段 + detail 专属字段）",
+                          "properties": {
+                            "id": { "type": "integer" },
+                            "title": { "type": "string" },
+                            "artist": { "type": "string" },
+                            "charter": { "type": "string" },
+                            "difficulty": { "type": "string" },
+                            "level": { "type": "string" },
+                            "bpm": { "type": "string" },
+                            "cover_url": { "type": "string" },
+                            "chart_url": { "type": ["string", "null"] },
+                            "meta_url": { "type": ["string", "null"] },
+                            "extra_url": { "type": ["string", "null"] },
+                            "assets_manifest": { "type": "array", "items": { "$ref": "#/components/schemas/ChartAsset" } },
+                            "file_url": { "type": ["string", "null"] },
+                            "audio_url": { "type": "string" },
+                            "uploader_id": { "type": "integer" },
+                            "uploader_name": { "type": "string" },
+                            "uploader_avatar": { "type": "string" },
+                            "status": { "type": "string" },
+                            "description": { "type": "string" },
+                            "play_count": { "type": "integer" },
+                            "like_count": { "type": "integer" },
+                            "published": { "type": "boolean" },
+                            "offset_val": { "type": "number" },
+                            "is_liked": { "type": "boolean" },
+                            "allow_ai_learning": { "type": "boolean" },
+                            "created_at": { "type": "string", "format": "date-time" }
+                          }
+                        },
+                        {
+                          "type": "array",
+                          "description": "action=history 返回谱面事件流",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "type": { "type": "string", "description": "事件类型：upload / audit 等" },
+                              "ts": { "type": "string", "format": "date-time" },
+                              "actor_id": { "type": "integer" },
+                              "actor_name": { "type": ["string", "null"] },
+                              "detail": { "type": "object", "description": "事件附加信息（type='audit' 时含 action/detail 等）", "additionalProperties": true }
+                            }
+                          }
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -933,11 +996,60 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {}
-                      }
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "description": "action=recent 返回最近成绩（含 username / chart_title）",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "score": { "type": "integer" },
+                              "acc": { "type": "number", "format": "float" },
+                              "rank": { "type": "string" },
+                              "reality": { "type": "number" },
+                              "achievement": { "type": "string" },
+                              "created_at": { "type": "string", "format": "date-time" },
+                              "username": { "type": "string" },
+                              "chart_title": { "type": "string" }
+                            }
+                          }
+                        },
+                        {
+                          "type": "array",
+                          "description": "action=leaderboard 返回排行榜（无 id / chart_title）",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "score": { "type": "integer" },
+                              "acc": { "type": "number", "format": "float" },
+                              "rank": { "type": "string" },
+                              "reality": { "type": "number" },
+                              "achievement": { "type": "string" },
+                              "username": { "type": "string" },
+                              "created_at": { "type": "string", "format": "date-time" }
+                            }
+                          }
+                        },
+                        {
+                          "type": "array",
+                          "description": "action=user 返回指定用户成绩（含 chart_title / cover_url）",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "score": { "type": "integer" },
+                              "acc": { "type": "number", "format": "float" },
+                              "rank": { "type": "string" },
+                              "reality": { "type": "number" },
+                              "achievement": { "type": "string" },
+                              "created_at": { "type": "string", "format": "date-time" },
+                              "chart_title": { "type": "string" },
+                              "cover_url": { "type": "string" }
+                            }
+                          }
+                        }
+                      ]
                     }
                   }
                 }
@@ -1342,7 +1454,7 @@
       "get": {
         "summary": "获取资源包列表/详情或下载资源包",
         "deprecated": false,
-        "description": "action=list：分页获取资源包，返回 { data: { items, total } }，items 中 meta 为 MiluneResourcePack::MetaData（.mrp 服务端解析结果），file_url 为资源包文件地址；sort 可选 popular（默认，下载量降序）/ time-newest（最新上传）/ time-oldest（最早上传），q 为服务端模糊匹配（name / author / description）。action=detail：按 id 获取单个资源包。action=download：302 重定向到资源包文件并使下载计数 +1。默认情况下仅返回 approved；admin/reviewer/moderator 可通过 status=pending 或 all 查看非 approved 资源包。列表结果最多缓存 60 秒，新上传或审核后的变化可能延后最多 60 秒才可见（详情在下载后会立即失效刷新）。",
+        "description": "action=list：分页获取资源包，返回 { data: { items, total } }，items 中 meta 为 MiluneResourcePack::MetaData（.mrp 服务端解析结果），file_url 为资源包文件地址；sort 可选 popular（默认，下载量降序）/ time-newest（最新上传）/ time-oldest（最早上传），q 为服务端模糊匹配（name / author / description）。action=detail：按 id 获取单个资源包。action=download：200 直接以 application/octet-stream 流式返回资源包文件并使下载计数 +1。默认情况下仅返回 approved；admin/reviewer/moderator 可通过 status=pending 或 all 查看非 approved 资源包。列表结果最多缓存 60 秒，新上传或审核后的变化可能延后最多 60 秒才可见（详情在下载后会立即失效刷新）。",
         "tags": [
           "资源包 (Resource Packs)"
         ],
@@ -1350,7 +1462,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。list=获取资源包列表，detail=获取详情（需要 id），download=下载资源包文件（需要 id，302 重定向并增加下载计数）。",
+            "description": "操作类型。list=获取资源包列表，detail=获取详情（需要 id），download=下载资源包文件（需要 id，200 流式返回并增加下载计数）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -1473,12 +1585,14 @@
                     "data"
                   ]
                 }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
               }
             },
-            "headers": {}
-          },
-          "302": {
-            "description": "Found - 重定向到资源包文件（action=download）",
             "headers": {}
           },
           "400": {
@@ -1729,7 +1843,7 @@
       "get": {
         "summary": "获取用户信息或用户列表",
         "deprecated": false,
-        "description": "获取用户资料/列表/关注关系等信息。说明：登录、注册、邮箱验证激活、找回密码等账号认证流程在 `/auth` 接口中（通过 `action` 区分）。",
+        "description": "获取用户资料/列表/关注关系等信息。action=me 需要 JWT 鉴权（匿名返回 401），其余 action 匿名可访问。说明：登录、注册、邮箱验证激活、找回密码等账号认证流程在 `/auth` 接口中（通过 `action` 区分）。",
         "tags": [
           "用户 (User)"
         ],
@@ -1737,7 +1851,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。detail=获取单个用户，get=同detail（兼容），list=获取用户列表。",
+            "description": "操作类型。detail=获取单个用户，get=同detail（兼容），list=获取用户列表，followers/following=获取关注/粉丝列表，me=获取当前登录用户（需 JWT，匿名返回 401）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -1792,8 +1906,11 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "type": "object",
-                      "properties": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "description": "action=detail/get/me 返回单个用户对象",
+                          "properties": {
                         "id": {
                           "type": "integer"
                         },
@@ -1831,7 +1948,64 @@
                         "role",
                         "created_at"
                       ]
+                    },
+                    {
+                      "type": "object",
+                      "description": "action=list 返回分页用户列表",
+                      "properties": {
+                        "data": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "username": { "type": "string" },
+                              "email": { "type": "string" },
+                              "avatar_url": { "type": "string" },
+                              "bio": { "type": "string" },
+                              "role": { "type": "string" },
+                              "milkloud_id": { "type": ["string", "null"] },
+                              "followers_count": { "type": "integer" },
+                              "following_count": { "type": "integer" },
+                              "created_at": { "type": "string" }
+                            }
+                          }
+                        },
+                        "page": { "type": "integer" },
+                        "limit": { "type": "integer" },
+                        "total": { "type": "integer" }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "action=followers/following 返回关注关系列表（行含 followed_at）",
+                      "properties": {
+                        "data": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "username": { "type": "string" },
+                              "email": { "type": "string" },
+                              "avatar_url": { "type": "string" },
+                              "bio": { "type": "string" },
+                              "role": { "type": "string" },
+                              "milkloud_id": { "type": ["string", "null"] },
+                              "followers_count": { "type": "integer" },
+                              "following_count": { "type": "integer" },
+                              "followed_at": { "type": "string", "format": "date-time" },
+                              "created_at": { "type": "string" }
+                            }
+                          }
+                        },
+                        "page": { "type": "integer" },
+                        "limit": { "type": "integer" },
+                        "total": { "type": "integer" }
+                      }
                     }
+                  ]
+                }
                   },
                   "required": [
                     "data"
@@ -2269,8 +2443,11 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "type": "array",
-                      "items": {
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "description": "type=announcements/team/creations/downloads 列表返回对应行数组",
+                          "items": {
                         "oneOf": [
                           {
                             "type": "object",
@@ -2301,39 +2478,118 @@
                               "excerpt": {
                                 "type": "string",
                                 "description": "First 200 characters of content"
+                              },
+                              "content": {
+                                "type": "string",
+                                "description": "公告正文（detail 返回）"
+                              },
+                              "show_cover": {
+                                "type": "boolean",
+                                "description": "是否展示封面"
                               }
                             }
                           },
                           {
                             "type": "object",
-                            "description": "Generic content item (creations/team/downloads)",
+                            "description": "Team（type=team 返回团队信息与成员列表）",
                             "properties": {
-                              "id": {
-                                "type": "integer"
-                              },
-                              "title": {
-                                "type": "string"
-                              },
-                              "author": {
-                                "type": "string"
-                              },
-                              "cover_url": {
-                                "type": "string"
-                              },
-                              "image_url": {
-                                "type": "string",
-                                "description": "主图片/立绘 URL（可选）"
+                              "title": { "type": "string", "description": "团队名称" },
+                              "members": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": { "type": "integer" },
+                                    "name": { "type": "string" },
+                                    "role": { "type": "string" },
+                                    "avatar_url": { "type": "string" },
+                                    "group_name": { "type": "string" },
+                                    "user_id": { "type": "integer" },
+                                    "created_at": { "type": "string", "format": "date-time" },
+                                    "bio": { "type": "string" },
+                                    "user_role": { "type": "string" },
+                                    "user_avatar_url": { "type": "string" }
+                                  }
+                                }
                               }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "Creation item（type=creations 返回创作行）",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "title": { "type": "string" },
+                              "author": { "type": "string" },
+                              "cover_url": { "type": "string" },
+                              "image_url": { "type": "string", "description": "主图片/立绘 URL（可选）" },
+                              "description": { "type": "string" },
+                              "type": { "type": "string", "description": "创作类型（如 video 等）" },
+                              "video_url": { "type": "string" },
+                              "created_at": { "type": "string", "format": "date-time" }
+                            }
+                          },
+                          {
+                            "type": "object",
+                            "description": "Download item（type=downloads 返回下载行）",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "title": { "type": "string" },
+                              "author": { "type": "string" },
+                              "cover_url": { "type": "string" },
+                              "image_url": { "type": "string", "description": "主图片/立绘 URL（可选）" }
                             }
                           }
                         ]
                       }
+                    },
+                    {
+                      "type": "object",
+                      "description": "type=announcements 且带 id/slug 时为公告详情对象（非数组）",
+                      "properties": {
+                        "id": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "content": { "type": "string" },
+                        "tag": { "type": "string" },
+                        "created_at": { "type": "string", "format": "date-time" },
+                        "slug": { "type": "string" },
+                        "show_cover": { "type": "boolean" },
+                        "cover_url": { "type": "string" },
+                        "tag_color": { "type": "string" },
+                        "excerpt": { "type": "string" }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "description": "type=comments 返回分页评论（data + page/limit/total）",
+                      "properties": {
+                        "data": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": { "type": "integer" },
+                              "content": { "type": "string" },
+                              "created_at": { "type": "string", "format": "date-time" },
+                              "edited_at": { "type": ["string", "null"] },
+                              "user_id": { "type": "integer" },
+                              "username": { "type": "string" },
+                              "avatar_url": { "type": "string" }
+                            }
+                          }
+                        },
+                        "page": { "type": "integer" },
+                        "limit": { "type": "integer" },
+                        "total": { "type": "integer" }
+                      }
                     }
-                  }
+                  ]
                 }
               }
-            },
-            "headers": {}
+            }
+          }
+        },
+        "headers": {}
           }
         },
         "security": []
@@ -3274,7 +3530,68 @@
         ],
         "responses": {
           "200": {
-            "description": "list: { data: [...], page, limit, total }；detail: { data: { ticket, messages, can_manage } }；stats: { data: { open, in_progress, resolved, rejected, auto_closed } }"
+            "description": "list: { data: [...], page, limit, total }；detail: { data: { ticket, messages, can_manage } }；stats: { data: { open, in_progress, resolved, rejected, auto_closed } }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "description": "action=list 返回分页工单列表",
+                          "properties": {
+                            "data": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "工单行（含 id/type/target_type/target_id/subject/status/created_at 等）"
+                              }
+                            },
+                            "page": { "type": "integer" },
+                            "limit": { "type": "integer" },
+                            "total": { "type": "integer" }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "description": "action=detail 返回工单详情",
+                          "properties": {
+                            "ticket": {
+                              "type": "object",
+                              "description": "工单对象"
+                            },
+                            "messages": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "description": "消息对象（含 sender_id/sender_name/content/created_at）"
+                              }
+                            },
+                            "can_manage": { "type": "boolean" }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "description": "action=stats 返回各状态计数",
+                          "properties": {
+                            "open": { "type": "integer" },
+                            "in_progress": { "type": "integer" },
+                            "resolved": { "type": "integer" },
+                            "rejected": { "type": "integer" },
+                            "auto_closed": { "type": "integer" }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "未登录"

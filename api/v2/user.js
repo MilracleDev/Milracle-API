@@ -72,7 +72,7 @@ export default async function handler(req, res) {
       return res.status(200).json({ user, data: user });
     } catch (e) {
       console.error('user:me error:', e);
-      return res.status(500).json({ error: e.message });
+      return res.status(500).json({ error: 'Internal server error' });
     }
   }
 
@@ -154,8 +154,8 @@ export default async function handler(req, res) {
 
               const query = `
                 SELECT ${listFields},
-                  COALESCE(followers.count, 0) AS followers_count,
-                  COALESCE(following.count, 0) AS following_count
+                  COALESCE(followers.count, 0)::int AS followers_count,
+                  COALESCE(following.count, 0)::int AS following_count
                 FROM Users u
                 LEFT JOIN (
                   SELECT following_id, COUNT(*) as count
@@ -224,8 +224,8 @@ export default async function handler(req, res) {
 
         const query = `
           SELECT ${listFields},
-            COALESCE(followers.count, 0) AS followers_count,
-            COALESCE(following.count, 0) AS following_count
+            COALESCE(followers.count, 0)::int AS followers_count,
+            COALESCE(following.count, 0)::int AS following_count
           FROM Users u
           LEFT JOIN (
             SELECT following_id, COUNT(*) as count
@@ -721,8 +721,8 @@ export default async function handler(req, res) {
             try {
               const userResult = await sql`
                 SELECT id, username, avatar_url, bio, created_at, milkloud_id,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id) AS followers_count,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id) AS following_count
+                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
                 FROM Users
                 WHERE id = ${id}
               `;
@@ -735,7 +735,7 @@ export default async function handler(req, res) {
                   user.is_following = false;
                 }
                 const chartsResult = await sql`
-                  SELECT * FROM Charts WHERE uploader_id = ${id} ${isSelfOrPrivileged ? sql`` : sql`AND status = 'approved'`} ORDER BY created_at DESC LIMIT 100
+                  SELECT * FROM Charts WHERE uploader_id = ${id}${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100
                 `;
                 rewriteUrlsInObject(user);
                 chartsResult.rows.forEach(rewriteUrlsInObject);
@@ -755,8 +755,8 @@ export default async function handler(req, res) {
       const payload = await cache.fetchOrSet(cacheKey, async () => {
         const userResult = await sql`
           SELECT id, username, avatar_url, bio, created_at, milkloud_id,
-            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id) AS followers_count,
-            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id) AS following_count
+            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
           FROM Users
           WHERE id = ${id}
         `;
@@ -773,7 +773,7 @@ export default async function handler(req, res) {
         }
 
         const chartsResult = await sql`
-          SELECT * FROM Charts WHERE uploader_id = ${id} ${isSelfOrPrivileged ? sql`` : sql`AND status = 'approved'`} ORDER BY created_at DESC LIMIT 100
+          SELECT * FROM Charts WHERE uploader_id = ${id}${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100
         `;
 
         // Rewrite URLs
@@ -787,7 +787,8 @@ export default async function handler(req, res) {
       try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
       return res.status(200).json(payload);
     } catch (error) {
-      return res.status(500).json({ error: error.message });
+      console.error('user: detail error:', error);
+      return res.status(500).json({ error: 'Internal server error' });
     }
   }
 
@@ -841,8 +842,8 @@ export default async function handler(req, res) {
             try {
               const { rows } = await sql.query(`
                 SELECT ${getFields},
-                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id) AS followers_count,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id) AS following_count
+                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
                 FROM Users
                 WHERE id = $1
               `, [Number(id)]);
@@ -872,8 +873,8 @@ export default async function handler(req, res) {
       const payload = await cache.fetchOrSet(cacheKey, async () => {
         const { rows } = await sql.query(`
           SELECT ${getFields},
-            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id) AS followers_count,
-            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id) AS following_count
+            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
           FROM Users
           WHERE id = $1
         `, [Number(id)]);
@@ -990,8 +991,8 @@ export default async function handler(req, res) {
 
       const { rows } = await sql`
         SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id) AS followers_count,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id) AS following_count
+          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
+          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count
         FROM Follows f
         JOIN Users u ON u.id = f.follower_id
         WHERE f.following_id = ${id}
@@ -1040,8 +1041,8 @@ export default async function handler(req, res) {
 
       const { rows } = await sql`
         SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id) AS followers_count,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id) AS following_count
+          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
+          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count
         FROM Follows f
         JOIN Users u ON u.id = f.following_id
         WHERE f.follower_id = ${id}
