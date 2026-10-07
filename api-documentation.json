@@ -456,7 +456,7 @@
       "get": {
         "summary": "获取谱面列表或详情",
         "deprecated": false,
-        "description": "支持多种 action：list（获取列表），detail（获取详情），history（获取谱面历史事件，返回 data: [ { type, ts, actor_id, actor_name?, detail? } ]）。list/detail/history 响应均可能命中 Redis 与进程内短期缓存；上传、删除、审核投票、发布审批、管理员状态更新会主动失效对应的列表/详情/历史缓存。history 响应的远端缓存 TTL 约 300 秒。",
+        "description": "支持多种 action：list（获取列表），detail（获取详情），moderate（管理操作：隐藏 hide / 拒绝 reject / 恢复 restore / 重新审核 re-review，需 admin/reviewer/moderator，上传者不可操作），history（获取谱面历史事件，返回 data: [ { type, ts, actor_id, actor_name?, detail? } ]；type='audit' 为管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。list/detail/history 响应均可能命中 Redis 与进程内短期缓存；上传、删除、审核投票、发布审批、管理员状态更新会主动失效对应的列表/详情/历史缓存。history 响应的远端缓存 TTL 约 300 秒。",
         "tags": [
           "谱面 (Charts)"
         ],
@@ -464,13 +464,14 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。list=获取列表，detail=获取详情，history=获取谱面审核/投票/上架记录（需要 id，返回 events 数组）。注意：读取结果可能被缓存；相关谱面发生上传、删除、审核投票、发布审批或管理员状态更新后，服务端会失效关联缓存。",
+            "description": "操作类型。list=获取列表，detail=获取详情，moderate=管理操作（隐藏 hide / 拒绝 reject / 恢复 restore / 重新审核 re-review，需 admin/reviewer/moderator，上传者不可操作），history=获取谱面审核/投票/上架/审计记录（需要 id，返回 events 数组，含 type='audit' 管理操作审计：delete/hide/reject/restore/re-review/vote/publish_approved/publish_rejected，携带 actor_name/action/detail）。注意：读取结果可能被缓存；相关谱面发生上传、删除、审核投票、发布审批或管理员状态更新后，服务端会失效关联缓存。",
             "required": false,
             "schema": {
               "type": "string",
               "enum": [
                 "list",
                 "detail",
+                "moderate",
                 "history",
                 "like"
               ],
@@ -527,7 +528,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Filter by status. Note: for anonymous users only 'approved' is returned unless admin/reviewer or uploader",
+            "description": "Filter by status. Note: for anonymous users only 'approved' is returned unless admin/reviewer or uploader. 软删除（hidden）谱面对普通用户完全不可见：任何查询（含 status=all 与上传者自身谱面）都不会检索到 hidden 谱面；detail 对 hidden 谱面仅 admin/moderator/reviewer 可见，上传者本人也不可见，管理角色可恢复。",
             "required": false,
             "schema": {
               "type": "string",
@@ -750,7 +751,7 @@
       "delete": {
         "summary": "删除谱面",
         "deprecated": false,
-        "description": "删除指定谱面。成功删除后，服务端会失效谱面列表缓存和该谱面的详情缓存，避免后续 GET /charts?action=list/detail 返回已删除谱面的旧数据。",
+        "description": "软删除指定谱面：不物理移除，仅将 Charts.status 置为 hidden（隐藏），投票/上架申请/成绩/点赞/评论等关联数据全部保留。隐藏谱面仅 admin/moderator/reviewer 可检索和查看（上传者本人也不可见），可随时通过 moderate restore 恢复。成功删除后服务端会失效谱面列表缓存和该谱面的详情缓存，避免后续 GET /charts?action=list/detail 返回已删除谱面的旧数据。",
         "tags": [
           "谱面 (Charts)"
         ],
@@ -780,7 +781,7 @@
         ],
         "responses": {
           "200": {
-            "description": "删除成功",
+            "description": "删除成功（软删除，谱面状态置为 hidden）",
             "headers": {}
           },
           "401": {
@@ -801,7 +802,7 @@
       "post": {
         "summary": "删除谱面 (兼容旧客户端，使用 POST 代替 DELETE)",
         "deprecated": false,
-        "description": "兼容旧客户端的删除入口（语义同 DELETE /charts?action=delete&id=...）。成功删除后会失效谱面列表缓存和该谱面的详情缓存。",
+        "description": "兼容旧客户端的删除入口（语义同 DELETE /charts?action=delete&id=...，软删除：不物理移除，仅将 Charts.status 置为 hidden，关联数据全部保留，仅管理角色可见可恢复）；并支持 action=moderate 管理操作（body 含 chartId 与 action，权限 admin/reviewer/moderator，上传者不可操作；hide=隐藏/reject=拒绝/restore=恢复/re-review=重新审核，其中 re-review 会清空 ChartVotes 重新进入审核）。成功删除后服务端会失效谱面列表缓存和该谱面的详情缓存。",
         "tags": [
           "谱面 (Charts)"
         ],
@@ -809,13 +810,14 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "delete=软删除（同 DELETE 语义）；like=点赞；moderate=管理操作（隐藏/拒绝/恢复/重新审核，需 admin/reviewer/moderator）。",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
                 "delete",
-                "like"
+                "like",
+                "moderate"
               ]
             }
           },
@@ -829,9 +831,39 @@
             }
           }
         ],
+        "requestBody": {
+          "description": "action=moderate 时为 application/json：chartId（要操作的谱面 ID）与 action（hide|reject|restore|re-review）。hide=隐藏（软删除语义，status 置 hidden）、reject=拒绝、restore=恢复（隐藏谱面重新可见）、re-review=重新审核（清空 ChartVotes 重新进入审核）。",
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "chartId": {
+                    "type": "integer",
+                    "description": "要操作的谱面 ID"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "hide",
+                      "reject",
+                      "restore",
+                      "re-review"
+                    ]
+                  }
+                },
+                "required": [
+                  "chartId",
+                  "action"
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "删除成功",
+            "description": "成功（删除为软删除，返回 status:'hidden'；moderate 返回更新后的谱面状态）",
             "headers": {}
           },
           "401": {
@@ -3524,7 +3556,8 @@
             "enum": [
               "pending",
               "approved",
-              "rejected"
+              "rejected",
+              "hidden"
             ]
           },
           "created_at": {

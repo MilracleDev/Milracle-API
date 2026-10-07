@@ -1,5 +1,6 @@
 import logger from '../_utils/logger.js';
 import { invalidateChartCaches } from '../_utils/chartCache.js';
+import { recordAuditLog } from '../_utils/auditLog.js';
 /* eslint-env node */
 import { sql } from '@vercel/postgres';
 import { verifyToken } from '../_utils/auth.js';
@@ -165,6 +166,11 @@ export default async function handler(req, res) {
       const { chartId, vote } = req.body || {};
       if (!chartId || !['approve', 'reject'].includes(vote)) return res.status(400).json({ error: 'chartId and vote (approve|reject) required' });
 
+      // 投票权限收紧：仅版主及以上（admin/moderator）可投票，reviewer 不再允许
+      if (user.role !== 'admin' && user.role !== 'moderator') {
+        return res.status(403).json({ error: '仅版主及以上可投票' });
+      }
+
       try {
         // 仅 pending 谱面可投票：已 approved/rejected 的审核不能再被翻状态
         const { rows: target } = await sql`SELECT status FROM Charts WHERE id = ${chartId}`;
@@ -196,6 +202,13 @@ export default async function handler(req, res) {
 
         await sql`UPDATE Charts SET status = ${newStatus} WHERE id = ${chartId}`;
 
+        // 审计：仅当状态实际变更（approved/rejected）时记录；pending 的普通投票已由 ChartVotes + history 覆盖
+        if (newStatus !== 'pending') {
+          try {
+            await recordAuditLog(sql, chartId, user.id, 'vote', { vote, status: newStatus, approves, rejects });
+          } catch (e) { logger.warn('Audit log record after vote failed', e && e.message ? e.message : e); }
+        }
+
         // Invalidate related cache
         try {
           const cache = (await import('../_utils/cache.js')).default;
@@ -226,10 +239,19 @@ export default async function handler(req, res) {
         } catch { /* ignore redis */ }
 
         const { rows } = await sql`
-          SELECT pr.id as request_id, c.id as id, c.title, c.cover_url, c.chart_url, u.username as requester_name, pr.requested_at as requested_at, pr.requested_by as requested_by, pr.processed, pr.approved
+          SELECT pr.id as request_id, c.id as id, c.title, c.cover_url, c.chart_url, u.username as requester_name, pr.requested_at as requested_at, pr.requested_by as requested_by, pr.processed, pr.approved,
+            COALESCE(v.approves, 0)::int AS approves,
+            COALESCE(v.rejects, 0)::int AS rejects
           FROM PublishRequests pr
           JOIN Charts c ON pr.chart_id = c.id
           LEFT JOIN Users u ON pr.requested_by = u.id
+          LEFT JOIN (
+            SELECT request_id,
+              SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
+              SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
+            FROM PublishRequestVotes
+            GROUP BY request_id
+          ) v ON v.request_id = pr.id
           WHERE pr.processed = FALSE
           ORDER BY pr.requested_at DESC
         `;
@@ -284,11 +306,18 @@ export default async function handler(req, res) {
                WHERE c.status = 'pending')
                UNION ALL
               (SELECT c.id as id, c.title, c.cover_url, c.chart_url, c.uploader_id, u2.username as uploader_name, pr.requested_at as ts,
-                'publish_request' as type, NULL::int AS approves, NULL::int AS rejects,
+                'publish_request' as type, COALESCE(v.approves, 0)::int AS approves, COALESCE(v.rejects, 0)::int AS rejects,
                 pr.id as request_id, pr.requested_by as requested_by, pr.requested_at as requested_at
                FROM PublishRequests pr
                JOIN Charts c ON pr.chart_id = c.id
                LEFT JOIN Users u2 ON pr.requested_by = u2.id
+               LEFT JOIN (
+                 SELECT request_id,
+                   SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
+                   SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
+                 FROM PublishRequestVotes
+                 GROUP BY request_id
+               ) v ON v.request_id = pr.id
                WHERE pr.processed = FALSE)
               ORDER BY ts DESC
               LIMIT ${limit} OFFSET ${offset}
@@ -315,10 +344,18 @@ export default async function handler(req, res) {
           } else if (filter === 'publish_requests') {
             const qres = await sql`
               SELECT c.id as id, c.title, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, pr.requested_at as ts,
-                'publish_request' as type, pr.id as request_id, pr.requested_by as requested_by, pr.requested_at as requested_at
+                'publish_request' as type, COALESCE(v.approves, 0)::int AS approves, COALESCE(v.rejects, 0)::int AS rejects,
+                pr.id as request_id, pr.requested_by as requested_by, pr.requested_at as requested_at
               FROM PublishRequests pr
               JOIN Charts c ON pr.chart_id = c.id
               LEFT JOIN Users u ON pr.requested_by = u.id
+              LEFT JOIN (
+                SELECT request_id,
+                  SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
+                  SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
+                FROM PublishRequestVotes
+                GROUP BY request_id
+              ) v ON v.request_id = pr.id
               WHERE pr.processed = FALSE
               ORDER BY pr.requested_at DESC
               LIMIT ${limit} OFFSET ${offset}
@@ -387,37 +424,84 @@ export default async function handler(req, res) {
       }
     }
 
-    // POST approve publish
+    // POST approve publish（双人投票制：approves>=2 通过，rejects>=1 打回，否则保持待审）
     if (action === 'approve-publish' && req.method === 'POST') {
       const { requestId, approve } = req.body || {};
       if (!requestId || typeof approve === 'undefined') return res.status(400).json({ error: 'requestId and approve(boolean) required' });
-      try {
-        // 原子消费：处理与标记在同一语句完成，并发第二个请求拿到 0 行 → 404
-        const { rows } = await sql`
-          UPDATE PublishRequests
-          SET processed = TRUE, processed_by = ${user.id}, processed_at = CURRENT_TIMESTAMP, approved = ${approve}
-          WHERE id = ${requestId} AND processed = FALSE
-          RETURNING chart_id
-        `;
-        if (!rows || rows.length === 0) return res.status(404).json({ error: 'Request not found or already processed' });
-        const reqRow = { chart_id: rows[0].chart_id };
 
-        // Invalidate studio queue so lists update promptly regardless of approve/reject
+      // 投票权限收紧：仅版主及以上（admin/moderator）可投票
+      if (user.role !== 'admin' && user.role !== 'moderator') {
+        return res.status(403).json({ error: '仅版主及以上可审批上架' });
+      }
+
+      try {
+        const { rows: reqRows } = await sql`SELECT id, chart_id, processed FROM PublishRequests WHERE id = ${requestId}`;
+        if (!reqRows || reqRows.length === 0) return res.status(404).json({ error: 'Request not found' });
+        const pr = reqRows[0];
+        if (pr.processed) return res.status(409).json({ error: '该上架申请已处理，不能再投票' });
+
+        // Upsert 投票（每人一票，重复投票覆盖旧票）
+        await sql`
+          INSERT INTO PublishRequestVotes (request_id, voter_id, vote)
+          VALUES (${requestId}, ${user.id}, ${approve ? 'approve' : 'reject'})
+          ON CONFLICT (request_id, voter_id) DO UPDATE SET vote = EXCLUDED.vote, created_at = CURRENT_TIMESTAMP
+        `;
+
+        // 重新统计
+        const { rows: counts } = await sql`
+          SELECT
+            (SELECT COUNT(*) FROM PublishRequestVotes v WHERE v.request_id = ${requestId} AND v.vote = 'approve') AS approves,
+            (SELECT COUNT(*) FROM PublishRequestVotes v WHERE v.request_id = ${requestId} AND v.vote = 'reject') AS rejects
+        `;
+        const approves = parseInt(counts[0].approves || 0, 10);
+        const rejects = parseInt(counts[0].rejects || 0, 10);
+
+        // 状态机：approves>=2 通过；rejects>=1 打回；否则保持待审
+        let processed = false;
+        let approved = false;
+        if (approves >= 2) { processed = true; approved = true; }
+        else if (rejects >= 1) { processed = true; approved = false; }
+
+        // Invalidate studio queue so lists update promptly regardless of outcome
         try {
           const cache = (await import('../_utils/cache.js')).default;
           await cache.invalidatePattern('studio:queue:*');
         } catch (e) { logger.warn('Cache invalidate for studio queue failed', e && e.message ? e.message : e); }
 
-        if (approve) {
-          await sql`UPDATE Charts SET published = TRUE WHERE id = ${reqRow.chart_id}`;
+        if (processed) {
+          // 原子消费：并发下第二个请求拿到 0 行 → 409
+          const { rows: updated } = await sql`
+            UPDATE PublishRequests
+            SET processed = TRUE, processed_by = ${user.id}, processed_at = CURRENT_TIMESTAMP, approved = ${approved}
+            WHERE id = ${requestId} AND processed = FALSE
+            RETURNING chart_id
+          `;
+          if (!updated || updated.length === 0) {
+            return res.status(409).json({ error: '该上架申请已处理，不能再投票' });
+          }
+          const reqRow = { chart_id: updated[0].chart_id };
+
+          if (approved) {
+            await sql`UPDATE Charts SET published = TRUE WHERE id = ${reqRow.chart_id}`;
+          }
+
+          // 审计：上架审批通过/打回均写入审计日志（含最终状态）
+          try {
+            await recordAuditLog(sql, reqRow.chart_id, user.id, approved ? 'publish_approved' : 'publish_rejected', { requestId, approved });
+          } catch (e) { logger.warn('Audit log record after publish failed', e && e.message ? e.message : e); }
 
           try {
             const cache = (await import('../_utils/cache.js')).default;
+            // 通过/打回都需失效该谱面 detail/history 缓存（审计记录立即可见）
             await invalidateChartCaches(reqRow.chart_id);
             await cache.invalidatePattern('studio:queue:*');
           } catch (e) { logger.warn('Cache invalidate after publish error', e && e.message ? e.message : e); }
         }
-        return res.status(200).json({ message: 'Processed' });
+
+        return res.status(200).json({
+          message: processed ? (approved ? '上架申请已通过' : '上架申请已驳回') : '投票已记录，仍需更多版主投票',
+          approves, rejects, processed, approved,
+        });
       } catch (error) {
         logger.error('studio:approve-publish error', error);
         return res.status(500).json({ error: error.message });

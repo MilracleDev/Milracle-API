@@ -101,6 +101,11 @@ pnpm check:openapi           # 校验 api-documentation.json 为合法 OpenAPI 3
   每用户每天最多创建 10 条（Redis 计数，超限返回 429 `rate_limited`）。
 - **证据附件**：`POST /api/v2/upload?type=evidence`（multipart，字段名 `file`），需登录，仅图片 / PDF，≤ 5MB，返回 `{ url }`。
 
+## 谱面审核与审计
+
+- **软删除**：删除谱面不物理移除，仅将 `Charts.status` 置为 `hidden`（隐藏），投票 / 上架申请 / 成绩 / 点赞 / 评论等关联数据全部保留；隐藏谱面仅 admin / moderator / reviewer 可检索与查看（上传者本人也不可见），可随时通过 `moderate restore` 恢复。
+- **管理操作审计**：moderate（hide / reject / restore / re-review）、投票（vote）与上架审批（approve-publish 通过 / 打回）均写入 `ChartAuditLog` 审计表（迁移 35），可通过 `GET /api/v2/charts?action=history` 查看 `type='audit'` 事件（携带 actor_name / action / detail）。
+
 ## 文档索引
 
 - [api-documentation.json](./api-documentation.json) — OpenAPI 3.1 接口文档（`pnpm check:openapi` 校验）

@@ -1179,7 +1179,38 @@ export default async function handler(req, res) {
 
     const githubId = String(ghUser.id);
     const githubLoginName = String(ghUser.login || `gh${githubId}`).slice(0, 100);
+
+    // 数据库列预检：GitHub 绑定依赖 33 号迁移（Users.github_id / github_username）。
+    // 若生产库未跑迁移，给出明确提示，而不是晦涩的 500。
+    try {
+      const { rows: colRows } = await sql`
+        SELECT column_name FROM information_schema.columns
+        WHERE table_name = 'users' AND column_name IN ('github_id', 'github_username')
+      `;
+      const colSet = new Set((colRows || []).map((r) => r.column_name));
+      if (!colSet.has('github_id') || !colSet.has('github_username')) {
+        return sendClientError(res, 500, 'GitHub 登录功能尚未完成数据库迁移，请联系管理员执行迁移脚本（33-add-github-to-users）', 'github_schema_missing');
+      }
+    } catch (e) {
+      console.warn('[auth:github-callback] schema precheck failed:', e && e.message ? e.message : e);
+    }
+
     const USER_FIELDS = 'id, username, email, avatar_url, bio, role, status, milkloud_id, github_id, github_username, created_at';
+    const USER_FIELDS_FALLBACK = 'id, username, email, avatar_url, bio, role, status, milkloud_id, created_at';
+    // 兼容旧库/列缺失：完整字段查询失败时回退到窄字段集（参考 admin.js 对 status 的 fallback）
+    const queryUserBy = async (column, value) => {
+      if (!['github_id', 'email', 'username'].includes(column)) {
+        throw new Error('unsafe user column: ' + column);
+      }
+      try {
+        const { rows } = await sql`SELECT ${sql.raw(USER_FIELDS)} FROM Users WHERE ${sql.raw(column)} = ${value}`;
+        return rows[0] || null;
+      } catch (err) {
+        console.warn('[auth:github-callback] full user select failed, falling back to narrower fields:', err && err.message ? err.message : err);
+        const { rows } = await sql`SELECT ${sql.raw(USER_FIELDS_FALLBACK)} FROM Users WHERE ${sql.raw(column)} = ${value}`;
+        return rows[0] || null;
+      }
+    };
 
     try {
       // 已登录（携带本站 JWT）→ 绑定当前账号
@@ -1189,10 +1220,7 @@ export default async function handler(req, res) {
         if (authHeader) me = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
       } catch { me = null; }
 
-      const { rows: linkedRows } = await sql`
-        SELECT ${sql.raw(USER_FIELDS)} FROM Users WHERE github_id = ${githubId}
-      `;
-      const linked = linkedRows.length ? linkedRows[0] : null;
+      const linked = await queryUserBy('github_id', githubId);
 
       if (me) {
         if (linked && linked.id !== me.id) {
@@ -1239,10 +1267,8 @@ export default async function handler(req, res) {
       let account = null;
       let createdNew = false;
       if (ghUser.email) {
-        const { rows: byEmail } = await sql`
-          SELECT ${sql.raw(USER_FIELDS)} FROM Users WHERE email = ${ghUser.email}
-        `;
-        if (byEmail.length) account = byEmail[0];
+        const byEmail = await queryUserBy('email', ghUser.email);
+        if (byEmail) account = byEmail;
       }
 
       if (account) {
@@ -1294,11 +1320,8 @@ export default async function handler(req, res) {
       // 冲突后按 github_id 重查，命中且未封禁则当作正常登录处理
       if (error && error.code === '23505' && typeof githubId !== 'undefined') {
         try {
-          const { rows: retryRows } = await sql`
-            SELECT ${sql.raw(USER_FIELDS)} FROM Users WHERE github_id = ${githubId}
-          `;
-          if (retryRows.length && retryRows[0].status !== 'banned') {
-            const linkedUser = retryRows[0];
+          const linkedUser = await queryUserBy('github_id', githubId);
+          if (linkedUser && linkedUser.status !== 'banned') {
             const retryToken = jwt.sign(
               { id: linkedUser.id, username: linkedUser.username, email: linkedUser.email, role: linkedUser.role },
               JWT_SECRET,
@@ -1318,6 +1341,7 @@ export default async function handler(req, res) {
           }
         } catch { /* fall through to generic error */ }
       }
+      console.error('[auth:github-callback] error:', { message: error && error.message, code: error && error.code, stack: error && error.stack });
       return sendError(res, error, { status: 500, publicMessage: '第三方登录失败，请稍后重试', code: 'github_callback_failed' });
     }
   }

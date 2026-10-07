@@ -5,6 +5,7 @@ import { rewriteUrlsInObject } from '../_utils/r2.js';
 import logger from '../_utils/logger.js';
 import localCache from '../_utils/localCache.js';
 import { CHARTS_CACHE_VERSION, chartDetailCacheKey, invalidateChartCaches } from '../_utils/chartCache.js';
+import { recordAuditLog } from '../_utils/auditLog.js';
 
 // Handle all charts-related endpoints: /api/v2/charts?action=list|detail|delete&id=...
 import { attachTiming } from '../_utils/timing.js';
@@ -131,19 +132,19 @@ export default async function handler(req, res) {
           }
         } else {
           // Regular users: by default see approved charts and their own charts
-          // If they explicitly ask for ?status=pending, only return their own pending charts
+          // hidden 谱面（软删除）对普通用户及上传者本人一律不可见，仅在管理端检索/查看
           if (statusQuery === 'pending') {
             whereClause += ` AND c.status = 'pending' AND c.uploader_id = $${paramIndex}`;
             params.push(currentUser.id);
             paramIndex++;
           } else if (statusQuery === 'all') {
             // Return all charts uploaded by the user regardless of status
-            whereClause += ` AND c.uploader_id = $${paramIndex}`;
+            whereClause += ` AND c.uploader_id = $${paramIndex} AND c.status <> 'hidden'`;
             params.push(currentUser.id);
             paramIndex++;
           } else {
             // default behavior: approved charts plus user's own charts (any status)
-            whereClause += ` AND (c.status = 'approved' OR c.uploader_id = $${paramIndex})`;
+            whereClause += ` AND (c.status = 'approved' OR (c.uploader_id = $${paramIndex} AND c.status <> 'hidden'))`;
             params.push(currentUser.id);
             paramIndex++;
           }
@@ -312,8 +313,14 @@ export default async function handler(req, res) {
           return res.status(401).json({ error: 'Unauthorized' });
         }
 
-        // Only uploader, admin, reviewer, or moderator can see non-approved charts
-        if (currentUser.role !== 'admin' &&
+        // hidden 谱面（软删除）仅管理角色可查看：上传者本人也不可见（对外表现为 404）
+        if (chart.status === 'hidden') {
+          if (currentUser.role !== 'admin' &&
+              currentUser.role !== 'reviewer' &&
+              currentUser.role !== 'moderator') {
+            return res.status(404).json({ error: 'Chart not found' });
+          }
+        } else if (currentUser.role !== 'admin' &&
             currentUser.role !== 'reviewer' &&
             currentUser.role !== 'moderator' &&
             currentUser.id !== chart.uploader_id) {
@@ -413,6 +420,15 @@ export default async function handler(req, res) {
           ORDER BY pr.requested_at ASC
         `;
 
+        // 3) audit log（delete/moderate/studio 等管理操作）
+        const { rows: auditLogs } = await sql`
+          SELECT a.chart_id, a.actor_id, u.username as actor_name, a.action, a.detail, a.created_at
+          FROM ChartAuditLog a
+          LEFT JOIN Users u ON u.id = a.actor_id
+          WHERE a.chart_id = ${id}
+          ORDER BY a.created_at ASC
+        `;
+
         // Build unified events array
         const evts = [];
         // creation event (use the chart row we queried above)
@@ -428,6 +444,21 @@ export default async function handler(req, res) {
           if (p.processed) {
             evts.push({ type: 'publish_processed', ts: p.processed_at, actor_id: p.processed_by, actor_name: p.processed_by_name, detail: { requestId: p.id, approved: p.approved } });
           }
+        }
+
+        for (const a of auditLogs) {
+          let parsedDetail = a.detail;
+          if (typeof a.detail === 'string' && a.detail) {
+            try { parsedDetail = JSON.parse(a.detail); } catch { /* keep raw string */ }
+          }
+          evts.push({
+            type: 'audit',
+            ts: a.created_at,
+            actor_id: a.actor_id,
+            actor_name: a.actor_name,
+            action: a.action,
+            detail: parsedDetail,
+          });
         }
 
         // sort by timestamp
@@ -476,15 +507,19 @@ export default async function handler(req, res) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
-      // 事务内清理依赖记录并删除谱面：Scores/Comments 等无 CASCADE 的表显式清理，
-      // 任一步失败整体回滚，不会留下删了一半的孤儿数据
+      // 软删除：不物理删除谱面及任何关联数据（投票/上架申请/成绩/点赞/评论全部保留），
+      // 仅将 Charts.status 置为 'hidden'；隐藏谱面仅管理角色可检索/查看，可随时恢复。
+      // 事务内同步写入审计日志，任一步失败整体回滚。
       await sql.begin(async (tx) => {
-        await tx`DELETE FROM ChartVotes WHERE chart_id = ${id}`;
-        await tx`DELETE FROM PublishRequests WHERE chart_id = ${id}`;
-        await tx`DELETE FROM Scores WHERE chart_id = ${id}`;
-        await tx`DELETE FROM ChartLikes WHERE chart_id = ${id}`;
-        await tx`DELETE FROM Comments WHERE target_type = 'chart' AND target_id = ${id}`;
-        await tx`DELETE FROM Charts WHERE id = ${id}`;
+        const { rows: updated } = await tx`
+          UPDATE Charts SET status = 'hidden'
+          WHERE id = ${id}
+          RETURNING id
+        `;
+        if (!updated || updated.length === 0) {
+          throw new Error('Chart not found');
+        }
+        await recordAuditLog(tx, id, currentUser.id, 'delete', '谱面已软删除（隐藏），保留全部关联数据');
       });
 
       // Optional: Clean up associated files from R2 (commented out as it may cause issues if files are shared)
@@ -504,9 +539,9 @@ export default async function handler(req, res) {
       //   console.error('R2 cleanup error:', r2Error);
       // }
 
-      // Invalidate cache for charts list and detail
+      // Invalidate cache for charts list, detail and history（含 history，确保审计后不被旧缓存污染）
       try {
-        await invalidateChartCaches(id, { includeHistory: false });
+        await invalidateChartCaches(id);
       } catch (cacheError) {
         console.error('Cache invalidation error:', cacheError);
         // Continue even if cache invalidation fails
@@ -519,9 +554,85 @@ export default async function handler(req, res) {
         await cache.invalidatePattern(`users:get:${chart.uploader_id}:*`);
       } catch { /* best-effort */ }
 
-      return res.status(200).json({ message: 'Chart deleted successfully' });
+      return res.status(200).json({ message: 'Chart hidden (soft delete)', status: 'hidden' });
     } catch (error) {
       console.error('charts:delete error:', error);
+      return res.status(500).json({ error: process.env.NODE_ENV !== 'production' ? (error.message || String(error)) : 'Internal Server Error' });
+    }
+  }
+
+  // POST /api/v2/charts?action=moderate - Hide/reject/restore a chart (admin/reviewer/moderator)
+  // 管理操作复用 Charts.status 字段：hide -> 'hidden'，reject -> 'rejected'，restore -> 'approved'
+  if (action === 'moderate') {
+    if (req.method !== 'POST') {
+      return res.status(405).json({ error: 'Method not allowed' });
+    }
+
+    let currentUser;
+    try {
+      currentUser = verifyToken(req);
+    } catch { return res.status(401).json({ error: 'Unauthorized' }); }
+
+    // 仅 admin/reviewer/moderator 可管理谱面（reviewer 有审核权，可执行隐藏/拒绝）
+    if (currentUser.role !== 'admin' &&
+        currentUser.role !== 'reviewer' &&
+        currentUser.role !== 'moderator') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const { chartId, action: moderation } = req.body || {};
+    if (!chartId || !moderation) {
+      return res.status(400).json({ error: 'chartId and action (hide|reject|restore|re-review) are required' });
+    }
+
+    if (!['hide', 'reject', 'restore', 're-review'].includes(moderation)) {
+      return res.status(400).json({ error: 'action must be "hide", "reject", "restore" or "re-review"' });
+    }
+
+    try {
+      // Ensure chart exists
+      const { rows } = await sql`SELECT uploader_id FROM Charts WHERE id = ${chartId}`;
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'Chart not found' });
+      }
+      const chart = rows[0];
+
+      const targetStatus = moderation === 'hide' ? 'hidden'
+        : moderation === 'reject' ? 'rejected'
+        : moderation === 're-review' ? 'pending'
+        : 'approved';
+
+      // 状态变更 + 审计日志事务化：hide/reject/restore/re-review 四个动作均写入审计，
+      // 任一步失败整体回滚，避免出现状态已变但无审计记录的情况
+      await sql.begin(async (tx) => {
+        await tx`UPDATE Charts SET status = ${targetStatus} WHERE id = ${chartId}`;
+
+        // re-review：重新进入审核流程，清空该谱面历史投票，避免旧投票影响新一轮审核
+        if (moderation === 're-review') {
+          await tx`DELETE FROM ChartVotes WHERE chart_id = ${chartId}`;
+        }
+
+        await recordAuditLog(tx, chartId, currentUser.id, moderation, `status -> ${targetStatus}`);
+      });
+
+      // Invalidate cache for charts list and detail
+      try {
+        await invalidateChartCaches(chartId);
+      } catch (cacheError) {
+        console.error('Cache invalidation error:', cacheError);
+        // Continue even if cache invalidation fails
+      }
+
+      // 用户主页内嵌该用户的谱面列表，状态变更后同步失效
+      try {
+        const cache = (await import('../_utils/cache.js')).default;
+        await cache.invalidatePattern(`users:detail:${chart.uploader_id}:*`);
+        await cache.invalidatePattern(`users:get:${chart.uploader_id}:*`);
+      } catch { /* best-effort */ }
+
+      return res.status(200).json({ message: 'Chart updated successfully', status: targetStatus });
+    } catch (error) {
+      console.error('charts:moderate error:', error);
       return res.status(500).json({ error: process.env.NODE_ENV !== 'production' ? (error.message || String(error)) : 'Internal Server Error' });
     }
   }
