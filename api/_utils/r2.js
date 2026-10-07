@@ -1,5 +1,6 @@
 /* eslint-env node */
-import { S3Client } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -48,7 +49,6 @@ export async function getPresignedPutUrl(key, contentType, expiresIn = 600) {
 
 // Helper to upload to R2 with better error messages
 export async function putObject(params) {
-  const { PutObjectCommand } = await import('@aws-sdk/client-s3');
   try {
     return await r2.send(new PutObjectCommand(params));
   } catch (e) {
