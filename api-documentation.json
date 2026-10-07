@@ -55,7 +55,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "milkloud-login: 重定向至 Milkloud 认证页。milkloud-callback: 接收 OIDC 回调 code 并由于后端处理。github-login: 生成一次性 state 并 302 跳转 GitHub 授权页（OAuth2 Authorization Code 流程）。github-callback: GET 容错入口，校验 state 后 302 转发到前端回调页（携带 code+state），缺 code/state 或 state 校验失败返回 405。",
+            "description": "milkloud-login: 重定向至 Milkloud 认证页。milkloud-callback: 接收 OIDC 回调 code 并由后端处理。github-login: 生成一次性 state 并 302 跳转 GitHub 授权页（OAuth2 Authorization Code 流程）。github-callback: GET 容错入口，校验 state 后 302 转发到前端回调页（携带 code+state），缺 code/state 或 state 校验失败返回 405。",
             "required": true,
             "schema": {
               "type": "string",
@@ -121,7 +121,7 @@
             "description": "Method Not Allowed。github-callback 收到 GET 但缺少 code/state，或 state 校验失败（Redis/Cookie 均未命中）。"
           },
           "500": {
-            "description": "Internal Server Error。GitHub 登录暂未配置（clientId/clientSecret 缺失），错误码 github_not_configured。",
+            "description": "服务器内部错误。GitHub 登录暂未配置（clientId/clientSecret 缺失），错误码 github_not_configured。",
             "content": {
               "application/json": {
                 "schema": {
@@ -134,7 +134,8 @@
               }
             }
           }
-        }
+        },
+        "operationId": "authGet"
       },
       "post": {
         "summary": "认证操作",
@@ -322,7 +323,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "认证请求体，结构随 action 变化（详见各分支）：login/register 传 email/username/password；verify/activate 传 email/code；reset-password 发送验证码模式仅传 email、完成重置模式传 email+code+newPassword；logout 可选 refreshToken；refresh 传 refreshToken；github-callback 传 code+state。"
         },
         "responses": {
           "200": {
@@ -352,7 +354,7 @@
                     },
                     "warning": {
                       "type": "string",
-                      "description": "Optional server warning (e.g., SMTP not configured)"
+                      "description": "可选的服务器告警（如 SMTP 未配置导致验证码邮件发送失败等）。"
                     },
                     "code": {
                       "type": "string",
@@ -389,7 +391,7 @@
             "headers": {}
           },
           "201": {
-            "description": "Created (used for registration)",
+            "description": "注册成功（action=register）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -423,7 +425,7 @@
             "headers": {}
           },
           "401": {
-            "description": "认证失败/未授权",
+            "description": "认证失败或未授权（如 refresh 时 Refresh Token 无效）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -438,7 +440,7 @@
             "headers": {}
           },
           "403": {
-            "description": "Forbidden（如邮箱未验证、账号封禁；或需要管理员权限的操作）。错误体统一为 { error, code }。GitHub 场景：account_banned（GitHub 登录/绑定时账号已被封禁）。",
+            "description": "无权限（如邮箱未验证、账号封禁；或需要管理员权限的操作）。错误体统一为 { error, code }。GitHub 场景：account_banned（GitHub 登录/绑定时账号已被封禁）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -453,35 +455,29 @@
             "headers": {}
           },
           "404": {
-            "description": "Not Found",
+            "description": "资源不存在。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {}
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "429": {
-            "description": "Too many requests - rate limit exceeded (e.g., verify/reset-password(send-code mode) limited to once per 30s per email)",
+            "description": "请求过于频繁，触发速率限制（如 verify / reset-password 发送验证码模式每邮箱 30 秒一次）。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error。错误体为 { error, code }：生产环境不回显内部错误详情（error 为面向用户的公网文案，如“登录失败，请稍后重试”；code 为机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed）。GitHub 场景：github_schema_missing（数据库未执行 33 号迁移，缺 github_id/github_username 列）、github_callback_failed（回调处理异常）。",
+            "description": "服务器内部错误。错误体为 { error, code }：生产环境不回显内部错误详情（error 为面向用户的公网文案，如“登录失败，请稍后重试”；code 为机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed）。GitHub 场景：github_schema_missing（数据库未执行 33 号迁移，缺 github_id/github_username 列）、github_callback_failed（回调处理异常）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -510,7 +506,7 @@
             }
           },
           "502": {
-            "description": "Bad Gateway。GitHub 上游错误：github_upstream_error（token 交换/用户信息请求异常）、github_userinfo_failed（获取 GitHub 用户信息失败）。",
+            "description": "网关错误。GitHub 上游错误：github_upstream_error（token 交换/用户信息请求异常）、github_userinfo_failed（获取 GitHub 用户信息失败）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -524,7 +520,8 @@
             }
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "authPost"
       }
     },
     "/api/v2/charts": {
@@ -601,7 +598,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Filter by status. Note: for anonymous users only 'approved' is returned unless admin/reviewer or uploader. 软删除（hidden）谱面对普通用户完全不可见：任何查询（含 status=all 与上传者自身谱面）都不会检索到 hidden 谱面；detail 对 hidden 谱面仅 admin/moderator/reviewer 可见，上传者本人也不可见，管理角色可恢复。",
+            "description": "按状态过滤。默认仅返回 approved；仅管理员/版主/审核员（admin/reviewer/moderator）或上传者本人可请求 pending / all。软删除（hidden）谱面对普通用户完全不可见：任何查询（含 status=all 与上传者自身谱面）都不会检索到 hidden 谱面；detail 对 hidden 谱面仅管理角色可见，上传者本人也不可见，管理角色可恢复。",
             "required": false,
             "schema": {
               "type": "string",
@@ -633,7 +630,7 @@
           {
             "name": "uploader_id",
             "in": "query",
-            "description": "Filter by uploader ID (optional)",
+            "description": "按上传者 ID 过滤（可选）。",
             "required": false,
             "schema": {
               "type": "string"
@@ -931,45 +928,59 @@
             "headers": {}
           },
           "400": {
-            "description": "请求参数错误",
+            "description": "请求参数错误（缺少必要参数，如 action=detail/history 未传 id）。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "message": {
-                      "type": "string"
-                    }
-                  },
-                  "example": {
-                    "message": "参数不合法"
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "404": {
-            "description": "谱面不存在",
+            "description": "谱面不存在。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "message": {
-                      "type": "string"
-                    }
-                  },
-                  "example": {
-                    "message": "谱面不存在"
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
-            },
-            "headers": {}
+            }
+          },
+          "401": {
+            "description": "未登录或令牌无效（访问需鉴权的谱面数据，如 hidden 谱面详情）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无权限访问（hidden 谱面对普通用户及上传者本人均不可见）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "chartsGet"
       },
       "delete": {
         "summary": "删除谱面",
@@ -982,7 +993,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "操作类型。delete=软删除谱面（需 JWT，仅上传者或管理角色）；like=点赞（DELETE 方法下不建议使用，请改用 POST）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -1008,19 +1019,53 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限删除该谱面（仅上传者或管理角色）。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少 id 或 action 取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "谱面不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不允许（DELETE 仅支持 action=delete）。"
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "chartsDelete"
       },
       "post": {
         "summary": "删除谱面 (兼容旧客户端，使用 POST 代替 DELETE)",
@@ -1090,26 +1135,60 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效（like/moderate 需要）。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（moderate 需 admin/reviewer/moderator，上传者不可操作）。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少 id / chartId 或 action 取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "谱面不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "方法不允许（POST 支持 action=delete/like/moderate）。"
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "chartsPost"
       }
     },
     "/api/v2/scores": {
       "get": {
         "summary": "获取成绩",
         "deprecated": false,
-        "description": "",
+        "description": "按 action 分发成绩查询：recent 返回当前用户的最近成绩列表（含用户名与谱面标题）；leaderboard 返回指定谱面的排行榜（需 chartId）；user 返回指定用户的历史成绩（需 user_id）。查询实时读库，不做结果缓存。",
         "tags": [
           "成绩 (Scores)"
         ],
@@ -1117,7 +1196,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型",
+            "description": "操作类型。recent=当前用户最近成绩；leaderboard=指定谱面排行榜（需 chartId）；user=指定用户成绩（需 user_id）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -1149,7 +1228,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。action=recent 返回最近成绩数组；leaderboard 返回排行榜数组；user 返回指定用户的成绩数组。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1274,21 +1353,42 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "未登录或令牌无效。"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "无权限访问。"
           },
           "500": {
-            "description": "Internal Server Error"
+            "description": "服务器内部错误。"
+          },
+          "400": {
+            "description": "请求参数错误（如 action=leaderboard 缺 chartId、action=user 缺 user_id）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "谱面或用户不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "scoresGet"
       },
       "post": {
         "summary": "上传成绩",
         "deprecated": false,
-        "description": "",
+        "description": "上传一次游玩成绩（action=upload）。请求体需包含 chartId（谱面 ID）、score（分数）与 acc（准确率）。需要 JWT 鉴权（Authorization 头）。",
         "tags": [
           "成绩 (Scores)"
         ],
@@ -1296,7 +1396,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "操作类型，固定为 upload（上传成绩）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -1331,19 +1431,60 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "上传成绩的请求体：chartId（谱面 ID，必填）；score（分数，必填）；acc（准确率，必填，0-100）。"
         },
         "responses": {
           "201": {
-            "description": "成绩上传成功",
-            "headers": {}
+            "description": "成绩上传成功。"
+          },
+          "400": {
+            "description": "请求参数错误（缺少 chartId / score / acc 或取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或令牌无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无权限访问。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "scoresPost"
       }
     },
     "/api/v2/records": {
@@ -1413,7 +1554,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。返回 { data: { items, total } }；每条记录含 props、file_url、file_hash、create_time。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1448,7 +1589,7 @@
             "headers": {}
           },
           "302": {
-            "description": "Found - 重定向到明文记录文件（action=download，记录已为明文时）",
+            "description": "重定向到明文记录文件（action=download，记录已为明文时）。",
             "headers": {}
           },
           "400": {
@@ -1456,60 +1597,40 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized - 缺少或无效的 JWT",
+            "description": "未登录或 JWT 无效。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "404": {
-            "description": "记录不存在（action=download）",
+            "description": "记录不存在（action=download）。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
@@ -1520,7 +1641,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "recordsGet"
       },
       "post": {
         "summary": "上传游玩记录",
@@ -1567,7 +1689,7 @@
         },
         "responses": {
           "200": {
-            "description": "上传成功",
+            "description": "上传成功。返回 { message, id, file_url?, file_hash? }（上传后记录进入审核/裁剪逻辑，列表可能延后最多 60 秒可见）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1599,28 +1721,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized - 缺少或无效的 JWT",
+            "description": "未登录或 JWT 无效。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
@@ -1631,28 +1743,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
@@ -1663,7 +1765,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "recordsPost"
       }
     },
     "/api/v2/resource_packs": {
@@ -1762,7 +1865,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。action=list 返回 { data: { items, total } }；detail 返回 { data: { ...ResourcePack } }；download 直接以 application/octet-stream 流式返回资源包文件。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1816,67 +1919,48 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "403": {
-            "description": "Forbidden - 非 approved 资源包且无权限下载",
+            "description": "无权限下载（非 approved 资源包）。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "404": {
-            "description": "资源包不存在",
+            "description": "资源包不存在。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "resourcePacksGet"
       },
       "post": {
         "summary": "上传资源包或审核资源包",
@@ -1945,7 +2029,7 @@
         },
         "responses": {
           "200": {
-            "description": "成功（upload 返回 { data: { id } }，review 返回 { data: { id } }）",
+            "description": "成功。upload 返回 { data: { id } }；review 返回 { data: { id } }。",
             "content": {
               "application/json": {
                 "schema": {
@@ -1976,83 +2060,59 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "403": {
-            "description": "Forbidden - 需要 admin/reviewer/moderator 权限",
+            "description": "无权限（review 需 admin/reviewer/moderator 权限）。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "404": {
-            "description": "资源包不存在",
+            "description": "资源包不存在。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "resourcePacksPost"
       }
     },
     "/api/v2/user": {
@@ -2115,7 +2175,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。action=detail/get 返回 { data: { ...User } }；list 返回 { data: { items, total } }；followers/following 返回 { data: [...] }；me 返回 { data: { ...User } }。",
             "content": {
               "application/json": {
                 "schema": {
@@ -2308,15 +2368,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "message": {
-                      "type": "string"
-                    }
-                  },
-                  "example": {
-                    "message": "参数不合法"
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
@@ -2327,31 +2379,44 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "message": {
-                      "type": "string"
-                    }
-                  },
-                  "example": {
-                    "message": "用户不存在"
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             },
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "401": {
+            "description": "未登录或令牌无效（action=me 匿名访问时返回）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "账号已被封禁或无权访问。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "userGet"
       },
       "post": {
-        "summary": "用户操作 (某些操作需管理员权限，例如修改其他用户)",
+        "summary": "用户操作（某些操作需管理员权限，例如修改其他用户）",
         "deprecated": false,
-        "description": "",
+        "description": "按 action 执行用户相关操作：update 更新当前用户信息（管理员可通过 ?id=<userId> 更新其他用户）；change-password 修改当前用户密码（管理员可通过 ?id=<userId> 代改且无需旧密码）；follow 关注或取消关注指定用户（body 需 userId 与 action=follow/unfollow）；me 获取当前登录用户信息。均需要 JWT 鉴权，部分操作要求管理员权限。",
         "tags": [
           "用户 (User)"
         ],
@@ -2359,7 +2424,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "操作类型。update=更新用户信息；change-password=修改密码；follow=关注/取消关注（body 需 userId 与 action）；me=获取当前登录用户信息。",
             "required": true,
             "schema": {
               "type": "string",
@@ -2439,7 +2504,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "请求体结构随 action 变化：update 传需更新的用户字段（如 username/bio/avatar_url 等）；change-password 传 oldPassword+newPassword（管理员代改时无需 oldPassword）；follow 传 userId 与 action=follow/unfollow；me 无需请求体。"
         },
         "responses": {
           "200": {
@@ -2447,30 +2513,41 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden - admin required for some actions",
+            "description": "无权限执行该操作（部分操作需管理员权限）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少必要字段或取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "userPost"
       }
     },
     "/api/v2/admin": {
       "get": {
         "summary": "管理员查询",
         "deprecated": false,
-        "description": "",
+        "description": "管理员专用查询接口，按 action 分发：stats 返回平台统计（用户 / 谱面 / 成绩等计数）；users 返回用户列表；charts 返回谱面列表。所有 action 均要求管理员权限（Authorization 携带管理员 JWT 或 ADMIN_SECRET），未通过鉴权时返回 401，无权限时返回 403。",
         "tags": [
           "管理员 (Admin)"
         ],
@@ -2478,7 +2555,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "查询类型。stats=平台统计；users=用户列表；charts=谱面列表。",
             "required": true,
             "schema": {
               "type": "string",
@@ -2492,7 +2569,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。action=stats 返回统计对象；users / charts 返回列表数组。",
             "content": {
               "application/json": {
                 "schema": {
@@ -2537,13 +2614,44 @@
               }
             },
             "headers": {}
+          },
+          "401": {
+            "description": "未登录或未提供有效管理员凭据。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无管理员权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "adminGet"
       },
       "put": {
         "summary": "管理员更新",
@@ -2556,7 +2664,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "更新类型。users=更新用户（如封禁/解封/改角色）；charts=更新谱面状态（如 hide/reject/restore/approve）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -2603,7 +2711,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "更新操作的请求体：action=users 时传用户字段（如 status/role）；action=charts 时传 charts 状态字段（如 status/published）。"
         },
         "responses": {
           "200": {
@@ -2611,15 +2720,15 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或未提供有效管理员凭据。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无管理员权限。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
           }
         },
@@ -2627,7 +2736,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "adminPut"
       }
     },
     "/api/v2/content": {
@@ -2642,7 +2752,7 @@
           {
             "name": "type",
             "in": "query",
-            "description": "",
+            "description": "内容类型。announcements=公告；team=团队成员；creations=创作；downloads=下载；comments=评论。",
             "required": true,
             "schema": {
               "type": "string",
@@ -2658,7 +2768,7 @@
           {
             "name": "id",
             "in": "query",
-            "description": "",
+            "description": "内容 ID。获取单条内容时指定（announcements/team/creations/downloads/comments 均适用）。",
             "required": false,
             "schema": {
               "type": "string"
@@ -2667,7 +2777,7 @@
           {
             "name": "slug",
             "in": "query",
-            "description": "",
+            "description": "内容 slug。公告/创作的唯一别名，指定时按 slug 获取单条内容。",
             "required": false,
             "schema": {
               "type": "string"
@@ -2685,7 +2795,7 @@
           {
             "name": "target",
             "in": "query",
-            "description": "评论目标类型 (type=comments 时), e.g., 'creation'",
+            "description": "评论目标类型（type=comments 时必填），如 creation / chart / resource_pack。",
             "required": false,
             "schema": {
               "type": "string"
@@ -2694,7 +2804,7 @@
           {
             "name": "targetId",
             "in": "query",
-            "description": "评论目标对象 ID (type=comments 时)",
+            "description": "评论目标对象 ID（type=comments 时必填）。",
             "required": false,
             "schema": {
               "type": "integer"
@@ -2713,7 +2823,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。type=announcements/team/creations/downloads 返回 { data: [...] }；type=comments 返回评论列表（含分页信息）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -2968,14 +3078,45 @@
               }
             },
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（如缺少 type 或 type=comments 时缺 target/targetId）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "内容不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "contentGet"
       },
       "post": {
         "summary": "创建内容",
         "deprecated": false,
-        "description": "",
+        "description": "创建内容，按 type 分发：announcements（公告）、team（团队成员）、downloads（下载）需要管理员权限；creations（创作）与 comments（评论）需要登录（JWT）。请求体字段随 type 不同而变化。",
         "tags": [
           "内容 (Content)"
         ],
@@ -2983,7 +3124,7 @@
           {
             "name": "type",
             "in": "query",
-            "description": "",
+            "description": "内容类型。announcements=公告；team=团队成员；creations=创作；downloads=下载；comments=评论。其中 announcements/team/downloads 需管理员权限，creations/comments 需登录。",
             "required": true,
             "schema": {
               "type": "string",
@@ -3006,7 +3147,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "创建内容的请求体，字段随 type 变化：announcements 需 title/content（可选 slug/tag/cover_url）；team 需 name/role/...；creations 需 title/description/...；downloads 需 title/url/...；comments 需 target/targetId/content。"
         },
         "responses": {
           "201": {
@@ -3014,28 +3156,49 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（需管理员或内容所有者）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少必要字段或取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "目标对象不存在（如评论的 target 对象）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "contentPost"
       },
       "put": {
         "summary": "更新内容",
         "deprecated": false,
-        "description": "",
+        "description": "更新内容，按 type 分发：team（团队成员）需要管理员权限；comments（评论）仅内容所有者或管理员可编辑。请求体字段随 type 不同而变化。",
         "tags": [
           "内容 (Content)"
         ],
@@ -3043,7 +3206,7 @@
           {
             "name": "type",
             "in": "query",
-            "description": "",
+            "description": "内容类型。仅 team 与 comments 支持更新。",
             "required": true,
             "schema": {
               "type": "string",
@@ -3063,7 +3226,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "更新内容的请求体，字段随 type 变化：team 更新成员信息；comments 更新评论内容（content）。"
         },
         "responses": {
           "200": {
@@ -3071,28 +3235,49 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（需管理员或内容所有者）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少必要字段或取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "内容不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "contentPut"
       },
       "delete": {
         "summary": "删除内容",
         "deprecated": false,
-        "description": "",
+        "description": "删除内容，按 type 分发，需 id 指定目标：announcements（公告）、team（团队成员）、downloads（下载）需要管理员权限；comments（评论）仅内容所有者或管理员可删除。",
         "tags": [
           "内容 (Content)"
         ],
@@ -3100,7 +3285,7 @@
           {
             "name": "type",
             "in": "query",
-            "description": "",
+            "description": "内容类型。announcements=公告；team=团队成员；downloads=下载；comments=评论。其中 announcements/team/downloads 需管理员权限，comments 需所有者或管理员。",
             "required": true,
             "schema": {
               "type": "string",
@@ -3115,7 +3300,7 @@
           {
             "name": "id",
             "in": "query",
-            "description": "",
+            "description": "内容 ID（必填，指定要删除的目标）。",
             "required": true,
             "schema": {
               "type": "string"
@@ -3128,28 +3313,49 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（需管理员或内容所有者）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少 id 或取值非法）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "内容不存在。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "contentDelete"
       }
     },
     "/api/v2/studio": {
       "get": {
-        "summary": "Studio 管理: 获取审核队列（支持待审核 / 上架申请 / 已通过 / 已上架 / 已拒绝等）",
+        "summary": "Studio 管理：获取审核队列（支持待审核 / 上架申请 / 已通过 / 已上架 / 已拒绝等）",
         "deprecated": false,
         "description": "action=queue 将返回统一队列（默认 filter=pending_queue）。支持额外 query 参数 filter（pending_queue|pending|publish_requests|approved|published|rejected_review|rejected_publish）、page、limit、q（搜索）。注意：队列结果会被短期缓存（默认 TTL ~5 秒），在投票/审批/上架申请后会立即失效。返回条目会包含 `cover_url` 与 `chart_url`（若有），对于上架申请条目还会包含 `request_id`（PublishRequests 表主键）。若设置 `FILE_CDN_DOMAIN`，URL 会在响应时自动替换为 CDN 域名。",
         "tags": [
@@ -3160,7 +3366,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "操作类型。pending=待审核队列；publish-requests=上架申请列表；queue=统一审核队列（默认 filter=pending_queue）。均要求管理员/版主权限。",
             "required": true,
             "schema": {
               "type": "string",
@@ -3192,7 +3398,7 @@
           {
             "name": "page",
             "in": "query",
-            "description": "",
+            "description": "页码，从 1 开始，默认 1。",
             "required": false,
             "schema": {
               "type": "integer"
@@ -3201,7 +3407,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "",
+            "description": "每页条数，默认 20，最大 100。",
             "required": false,
             "schema": {
               "type": "integer"
@@ -3219,7 +3425,7 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。返回审核队列数组（含 cover_url、chart_url；上架申请条目含 request_id）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3292,16 +3498,47 @@
               }
             },
             "headers": {}
+          },
+          "401": {
+            "description": "未登录或令牌无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无管理员/版主权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "studioGet"
       },
       "post": {
-        "summary": "Studio 操作: 投票/申请上架/处理上架",
+        "summary": "Studio 操作：投票 / 申请上架 / 处理上架",
         "deprecated": false,
         "description": "action=vote (body: chartId, vote=approve|reject), action=request-publish (body: chartId), action=approve-publish (body: requestId, approve=true|false)。投票或发布审批成功后，服务端会失效对应谱面的列表/详情/历史缓存，并刷新 Studio 队列缓存。",
         "tags": [
@@ -3312,7 +3549,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "",
+            "description": "操作类型。vote=审核投票（body 含 chartId 与 vote=approve|reject，需版主及以上）；request-publish=申请上架（body 含 chartId，仅谱面上传者本人）；approve-publish=审批上架（body 含 requestId 与 approve=true|false，需版主及以上）。",
             "required": true,
             "schema": {
               "type": "string",
@@ -3332,26 +3569,68 @@
                 "properties": {}
               }
             }
-          }
+          },
+          "description": "操作请求体：vote：{ chartId, vote: 'approve'|'reject' }；request-publish：{ chartId }；approve-publish：{ requestId, approve: true|false }。"
         },
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。返回 { message, data }，data 为更新后的谱面或审批结果。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（缺少 chartId / requestId / approve 等必要字段）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或令牌无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无权限执行该操作（vote/approve-publish 需版主及以上；request-publish 仅谱面上传者本人）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "studioPost"
       }
     },
     "/api/v2/upload": {
       "get": {
-        "summary": "上传文件 / 头像代理 (File Upload / Avatar Proxy)",
+        "summary": "获取 presigned 上传地址 / 头像代理",
         "deprecated": false,
-        "description": "上传相关操作（multipart/form-data，字段名 file）：type=avatar 上传头像并返回 { url }；type=evidence 上传工单证据（图片或 PDF，≤5MB）；type=chart-zip 上传谱面包（服务端解包后逐文件写入 R2，并生成 assets_manifest）；type=chart 上传裸谱面文件；type=file 需要 ADMIN_SECRET 或管理员/reviewer 权限。注意：服务端不提供 presigned URL，客户端请直接上传到本接口。action=avatar 时代理返回用户头像（示例: /api/v2/upload?action=avatar&userId=123）。",
+        "description": "上传模块的只读/代理入口，按 action 或 type 分发：action=avatar 公开代理返回指定用户的头像（userId 必填；无自定义头像时返回内置默认头像，图片流或 302 跳转 CDN）；type=presign 请求 presigned 上传地址（需 ADMIN_SECRET 或管理员/reviewer 权限），返回 { url, key, publicUrl } 供客户端直传。上传文件本体请使用 POST /api/v2/upload（服务端不提供 presigned URL 的直接上传场景，客户端直接 POST 本接口）。",
         "tags": [
           "上传 (Upload)"
         ],
@@ -3359,19 +3638,19 @@
           {
             "name": "type",
             "in": "query",
-            "description": "type=presign 时表示请求 presigned 上传地址",
+            "description": "type=presign 时请求 presigned 上传地址（需 ADMIN_SECRET 或管理员/reviewer 权限）。",
             "required": false,
             "schema": {
               "type": "string",
               "enum": [
-                "evidence"
+                "presign"
               ]
             }
           },
           {
             "name": "action",
             "in": "query",
-            "description": "action=avatar 时代理并返回用户头像（示例: /api/v2/upload?action=avatar&userId=123）",
+            "description": "action=avatar 时公开代理并返回用户头像（示例：/api/v2/upload?action=avatar&userId=123，userId 必填）。",
             "required": false,
             "schema": {
               "type": "string",
@@ -3383,7 +3662,7 @@
           {
             "name": "filename",
             "in": "query",
-            "description": "期望写入的文件名（会作为 Key 的后缀）",
+            "description": "期望写入的文件名（作为对象 Key 的后缀，type=presign 时使用）。",
             "required": false,
             "schema": {
               "type": "string"
@@ -3392,7 +3671,7 @@
           {
             "name": "contentType",
             "in": "query",
-            "description": "将要上传的文件的 Content-Type（用于生成签名）",
+            "description": "将要上传文件的 Content-Type（用于生成签名，type=presign 时使用）。",
             "required": false,
             "schema": {
               "type": "string"
@@ -3401,7 +3680,7 @@
           {
             "name": "Authorization",
             "in": "header",
-            "description": "JWT Bearer Token for admin/reviewer or 'Bearer <ADMIN_SECRET>'",
+            "description": "管理员 JWT Bearer Token 或 'Bearer <ADMIN_SECRET>'（type=presign 时使用）。",
             "required": true,
             "example": "",
             "schema": {
@@ -3441,23 +3720,34 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（type=file 需 ADMIN_SECRET 或管理员/reviewer 权限）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
+          },
+          "400": {
+            "description": "请求参数错误（action=avatar 缺 userId；type=presign 缺 filename/contentType）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "uploadGet"
       },
       "post": {
         "summary": "文件上传",
@@ -3545,7 +3835,8 @@
               }
             }
           },
-          "required": true
+          "required": true,
+          "description": "multipart/form-data，文件字段名为 file。type=chart-zip 时上传 .zip 谱面包；type=avatar 上传头像图片；type=chart 上传裸谱面文件；type=evidence 上传工单证据（图片或 PDF，≤5MB）；type=file 需 ADMIN_SECRET 或管理员/reviewer 权限。"
         },
         "responses": {
           "200": {
@@ -3588,7 +3879,7 @@
             "headers": {}
           },
           "201": {
-            "description": "Created (e.g., simple chart upload)",
+            "description": "创建成功（如裸谱面文件上传）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -3607,15 +3898,15 @@
             "headers": {}
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "未登录或令牌无效。",
             "headers": {}
           },
           "403": {
-            "description": "Forbidden",
+            "description": "无权限执行该操作（type=file 需 ADMIN_SECRET 或管理员/reviewer 权限）。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
           }
         },
@@ -3623,7 +3914,8 @@
           {
             "bearerAuth": []
           }
-        ]
+        ],
+        "operationId": "uploadPost"
       }
     },
     "/api/v2/convert-zip": {
@@ -3648,7 +3940,7 @@
           {
             "name": "source",
             "in": "query",
-            "description": "谱面来源",
+            "description": "谱面来源。phizone=来自 Phizone 的谱面；local=本地上传谱面。",
             "required": false,
             "example": "local",
             "schema": {
@@ -3777,7 +4069,7 @@
             "headers": {}
           },
           "400": {
-            "description": "Bad Request (missing parameters)",
+            "description": "请求参数错误（缺少必要参数，如 chartId）。",
             "headers": {}
           },
           "403": {
@@ -3795,15 +4087,16 @@
             "headers": {}
           },
           "404": {
-            "description": "Not Found (chart not found)",
+            "description": "谱面不存在。",
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error",
+            "description": "服务器内部错误。",
             "headers": {}
           }
         },
-        "security": []
+        "security": [],
+        "operationId": "convertZipGet"
       }
     },
     "/api/v2/tickets": {
@@ -3818,7 +4111,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型",
+            "description": "操作类型。list=工单列表；detail=工单详情+消息流；stats=各状态计数（仅版主及以上）。",
             "required": true,
             "example": "list",
             "schema": {
@@ -3990,15 +4283,26 @@
             }
           },
           "401": {
-            "description": "未登录"
+            "description": "未登录或令牌无效。"
           },
           "403": {
             "description": "无权访问（scope=all 需要版主及以上；详情仅本人或版主及以上）"
           },
           "404": {
             "description": "工单不存在"
+          },
+          "500": {
+            "description": "服务器内部错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
-        }
+        },
+        "operationId": "ticketsGet"
       },
       "post": {
         "summary": "工单: 创建 / 回复 / 认领 / 结案 / 驳回",
@@ -4011,7 +4315,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型",
+            "description": "操作类型。create=创建工单；reply=回复（internal=true 为内部备注）；claim=认领；resolve=结案；reject=驳回。",
             "required": true,
             "example": "create",
             "schema": {
@@ -4089,12 +4393,12 @@
                   }
                 },
                 "required": [
-                  "action",
                   "content"
                 ]
               }
             }
-          }
+          },
+          "description": "请求体字段按 action 不同：create 需 type（工单类型：report_user / report_chart / report_resource_pack / general）与 content（内容），举报类需 targetType+targetId，通用工单需 subject（至少 2 个字），可选 reason/attachments；reply 需 content（internal=true 时为内部备注，仅版主及以上）；claim 无额外字段；resolve / reject 可带 note。action 本身为 query 参数。"
         },
         "responses": {
           "200": {
@@ -4107,10 +4411,10 @@
             "description": "参数不合法（invalid_request / invalid_type / invalid_target）"
           },
           "401": {
-            "description": "未登录"
+            "description": "未登录或令牌无效。"
           },
           "403": {
-            "description": "无权操作"
+            "description": "无权限操作（如非版主执行 reply(internal)/claim/resolve/reject；非举报人访问他人工单）。"
           },
           "404": {
             "description": "工单或举报对象不存在"
@@ -4120,8 +4424,19 @@
           },
           "429": {
             "description": "rate_limited（每天最多 10 条）"
+          },
+          "500": {
+            "description": "服务器内部错误（如创建工单失败 create_failed）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
-        }
+        },
+        "operationId": "ticketsPost"
       }
     }
   },
