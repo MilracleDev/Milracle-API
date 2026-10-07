@@ -8,6 +8,7 @@ import { rewriteUrlsInObject } from '../_utils/r2.js';
 // /api/v2/content?type=announcements|team|creations|downloads
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
+import { serverError } from '../_utils/respond.js';
 
 // In-memory inflight map to prevent stampedes for heavy endpoints (module-scope)
 const inflightAnnouncements = new Map();
@@ -516,7 +517,7 @@ export default async function handler(req, res) {
           return res.status(201).json({ message: 'Comment added' })
         } catch (e) {
           console.error('content:comments:post error', e)
-          return res.status(500).json({ error: e.message })
+          return serverError(res, e, { code: 'comment_post_failed', context: 'content:comments POST' })
         }
       }
 
@@ -547,7 +548,7 @@ export default async function handler(req, res) {
           return res.status(200).json({ message: 'Comment updated' })
         } catch (e) {
           console.error('content:comments:put error', e)
-          return res.status(500).json({ error: e.message })
+          return serverError(res, e, { code: 'comment_update_failed', context: 'content:comments PUT' })
         }
       }
 
@@ -577,7 +578,7 @@ export default async function handler(req, res) {
           return res.status(200).json({ message: 'Comment deleted' })
         } catch (e) {
           console.error('content:comments:delete error', e)
-          return res.status(500).json({ error: e.message })
+          return serverError(res, e, { code: 'comment_delete_failed', context: 'content:comments DELETE' })
         }
       }
 
@@ -598,7 +599,15 @@ export default async function handler(req, res) {
 
         const cache = (await import('../_utils/cache.js')).default;
         const localCache = (await import('../_utils/localCache.js')).default;
-        const cacheKey = author ? redis.key(`creations:list:${author}`) : redis.key('creations:list:all');
+        // 缓存键必须包含所有影响结果的维度。注意：仅 ?authorId= 时 author 为 undefined，
+        // 若落到 creations:list:all，会把"按 authorId 过滤后的结果"误存为该全量键，
+        // 导致不同作者的筛选请求互相串缓存（甚至把 A 的作品返回给查 B 的请求）。
+        const authorIdNum = req.query.authorId ? parseInt(req.query.authorId, 10) : null;
+        const cacheKey = author
+          ? redis.key(`creations:list:${author}`)
+          : (authorIdNum && !isNaN(authorIdNum))
+            ? redis.key(`creations:list:authorId:${authorIdNum}`)
+            : redis.key('creations:list:all');
 
         // Fast local cache
         try {
@@ -789,9 +798,17 @@ export default async function handler(req, res) {
           cached = null;
         }
         if (cached) {
-          const parsed = JSON.parse(cached);
-          parsed.forEach(rewriteUrlsInObject);
-          return res.status(200).json({ data: parsed });
+          // 缓存内容损坏时不能让 JSON.parse 把整个请求打成 500：当作未命中回源重建。
+          let parsed = null;
+          try {
+            parsed = JSON.parse(cached);
+          } catch (e) {
+            console.warn('content: corrupted downloads cache, refetching from DB', e && e.message ? e.message : e);
+          }
+          if (Array.isArray(parsed)) {
+            parsed.forEach(rewriteUrlsInObject);
+            return res.status(200).json({ data: parsed });
+          }
         }
 
         const { rows } = await sql`SELECT * FROM Downloads ORDER BY created_at DESC`;

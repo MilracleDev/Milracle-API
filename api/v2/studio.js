@@ -3,9 +3,11 @@ import { invalidateChartCaches } from '../_utils/chartCache.js';
 import { recordAuditLog } from '../_utils/auditLog.js';
 /* eslint-env node */
 import { sql } from '@vercel/postgres';
+import redis from '../_utils/redis.js';
 import { verifyToken } from '../_utils/auth.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import { applyCors } from '../_utils/http.js';
+import { serverError } from '../_utils/respond.js';
 
 // /api/v2/studio?action=pending|vote|publish-requests|approve-publish|request-publish
 export default async function handler(req, res) {
@@ -48,87 +50,35 @@ export default async function handler(req, res) {
 
         const likeQ = q ? `%${q}%` : null;
 
-        // Aggregated vote counts using JOIN to avoid per-row subqueries
-        let query;
+        // 原先这里按 (有无搜索词) × (ASC/DESC) 复制了 4 份几乎完全相同的 SQL，
+        // 任何一处改动都得同步改 4 遍。差异只有 ORDER BY 方向和可选的 ILIKE 条件，
+        // 用参数化拼接合成一条即可（sort 只有 ASC/DESC 两个硬编码取值，无注入风险）。
+        const queryParams = [limit, offset];
+        let searchClause = '';
         if (q) {
-          if (sort === 'ASC') {
-            query = await sql`
-              SELECT c.id, c.title, c.artist, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, c.created_at,
-                COALESCE(v.approves, 0)::int AS approves,
-                COALESCE(v.rejects, 0)::int AS rejects
-              FROM Charts c
-              LEFT JOIN Users u ON c.uploader_id = u.id
-              LEFT JOIN (
-                SELECT chart_id,
-                  SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
-                  SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
-                FROM ChartVotes
-                GROUP BY chart_id
-              ) v ON v.chart_id = c.id
-              WHERE c.status = 'pending'
-                AND (c.title ILIKE ${likeQ} OR c.artist ILIKE ${likeQ} OR u.username ILIKE ${likeQ})
-              ORDER BY c.created_at ASC
-              LIMIT ${limit} OFFSET ${offset}
-            `;
-          } else {
-            query = await sql`
-              SELECT c.id, c.title, c.artist, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, c.created_at,
-                COALESCE(v.approves, 0)::int AS approves,
-                COALESCE(v.rejects, 0)::int AS rejects
-              FROM Charts c
-              LEFT JOIN Users u ON c.uploader_id = u.id
-              LEFT JOIN (
-                SELECT chart_id,
-                  SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
-                  SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
-                FROM ChartVotes
-                GROUP BY chart_id
-              ) v ON v.chart_id = c.id
-              WHERE c.status = 'pending'
-                AND (c.title ILIKE ${likeQ} OR c.artist ILIKE ${likeQ} OR u.username ILIKE ${likeQ})
-              ORDER BY c.created_at DESC
-              LIMIT ${limit} OFFSET ${offset}
-            `;
-          }
-        } else {
-          if (sort === 'ASC') {
-            query = await sql`
-              SELECT c.id, c.title, c.artist, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, c.created_at,
-                COALESCE(v.approves, 0)::int AS approves,
-                COALESCE(v.rejects, 0)::int AS rejects
-              FROM Charts c
-              LEFT JOIN Users u ON c.uploader_id = u.id
-              LEFT JOIN (
-                SELECT chart_id,
-                  SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
-                  SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
-                FROM ChartVotes
-                GROUP BY chart_id
-              ) v ON v.chart_id = c.id
-              WHERE c.status = 'pending'
-              ORDER BY c.created_at ASC
-              LIMIT ${limit} OFFSET ${offset}
-            `;
-          } else {
-            query = await sql`
-              SELECT c.id, c.title, c.artist, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, c.created_at,
-                COALESCE(v.approves, 0)::int AS approves,
-                COALESCE(v.rejects, 0)::int AS rejects
-              FROM Charts c
-              LEFT JOIN Users u ON c.uploader_id = u.id
-              LEFT JOIN (
-                SELECT chart_id,
-                  SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
-                  SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
-                FROM ChartVotes
-                GROUP BY chart_id
-              ) v ON v.chart_id = c.id
-              WHERE c.status = 'pending'
-              ORDER BY c.created_at DESC
-              LIMIT ${limit} OFFSET ${offset}
-            `;
-          }
+          queryParams.push(`%${q}%`);
+          searchClause = ` AND (c.title ILIKE $3 OR c.artist ILIKE $3 OR u.username ILIKE $3)`;
         }
+        const { rows: pendingRows } = await sql.query(
+          `
+            SELECT c.id, c.title, c.artist, c.cover_url, c.chart_url, c.uploader_id, u.username as uploader_name, c.created_at,
+              COALESCE(v.approves, 0)::int AS approves,
+              COALESCE(v.rejects, 0)::int AS rejects
+            FROM Charts c
+            LEFT JOIN Users u ON c.uploader_id = u.id
+            LEFT JOIN (
+              SELECT chart_id,
+                SUM(CASE WHEN vote = 'approve' THEN 1 ELSE 0 END) AS approves,
+                SUM(CASE WHEN vote = 'reject' THEN 1 ELSE 0 END) AS rejects
+              FROM ChartVotes
+              GROUP BY chart_id
+            ) v ON v.chart_id = c.id
+            WHERE c.status = 'pending'${searchClause}
+            ORDER BY c.created_at ${sort === 'ASC' ? 'ASC' : 'DESC'}
+            LIMIT $1 OFFSET $2
+          `,
+          queryParams
+        );
 
         const totalRes = q
           ? await sql`
@@ -139,7 +89,7 @@ export default async function handler(req, res) {
             `
           : await sql`SELECT COUNT(*) as count FROM Charts WHERE status = 'pending'`;
 
-        const rows = (await query).rows || [];
+        const rows = pendingRows || [];
         const total = parseInt(totalRes.rows[0].count, 10) || 0;
 
         // Ensure any returned URLs are rewritten to CDN if configured
@@ -157,7 +107,7 @@ export default async function handler(req, res) {
         return res.status(200).json(result);
       } catch (error) {
         logger.error('studio:pending error', error);
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'studio_pending_failed', context: 'studio:pending' });
       }
     }
 
@@ -220,7 +170,7 @@ export default async function handler(req, res) {
         return res.status(200).json({ message: 'Vote recorded', approves, rejects, status: newStatus });
       } catch (error) {
         logger.error('studio:vote error', error);
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'studio_vote_failed', context: 'studio:vote' });
       }
     }
 
@@ -269,7 +219,7 @@ export default async function handler(req, res) {
         return res.status(200).json(result);
       } catch (error) {
         logger.error('studio:publish-requests error', error);
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'studio_publish_requests_failed', context: 'studio:publish-requests' });
       }
     }
 
@@ -283,7 +233,9 @@ export default async function handler(req, res) {
         const q = req.query.q ? String(req.query.q).trim() : null;
 
         const cache = (await import('../_utils/cache.js')).default;
-        const cacheKey = `studio:queue:${filter}:page:${page}:limit:${limit}:q:${q || ''}`;
+        // 必须走 redis.key() 加前缀：否则写入的是无前缀键，而 invalidatePattern('studio:queue:*')
+        // 会加前缀匹配，永远命中不了 → 队列缓存无法主动失效。
+        const cacheKey = redis.key(`studio:queue:${filter}:page:${page}:limit:${limit}:q:${q || ''}`);
 
         const result = await cache.fetchOrSet(cacheKey, async () => {
           let rows = [];
@@ -420,7 +372,7 @@ export default async function handler(req, res) {
         return res.status(200).json(result);
       } catch (error) {
         logger.error('studio:queue error', error);
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'studio_queue_failed', context: 'studio:queue' });
       }
     }
 
@@ -504,7 +456,7 @@ export default async function handler(req, res) {
         });
       } catch (error) {
         logger.error('studio:approve-publish error', error);
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'studio_approve_publish_failed', context: 'studio:approve-publish' });
       }
     }
 
@@ -542,7 +494,7 @@ export default async function handler(req, res) {
       return res.status(200).json({ message: 'Publish requested' });
     } catch (error) {
       logger.error('studio:request-publish error', error);
-      return res.status(500).json({ error: error.message });
+      return serverError(res, error, { code: 'studio_request_publish_failed', context: 'studio:request-publish' });
     }
   }
 

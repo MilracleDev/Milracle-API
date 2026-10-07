@@ -19,7 +19,10 @@
     "backup:db": "node scripts/backup-database.js",
     "restore:db": "node scripts/restore-database.js",
     "clean:codes": "node scripts/clean-expired-codes.js",
-    "check:openapi": "node scripts/validate-openapi.js"
+    "check:openapi": "node scripts/validate-openapi.js",
+    "check:modules": "node scripts/selftest-modules.mjs",
+    "check:all": "node scripts/selftest-modules.mjs && node scripts/validate-openapi.js",
+    "docs": "node scripts/gen-api-docs.mjs && node scripts/validate-openapi.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.956.0",

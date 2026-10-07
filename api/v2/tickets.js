@@ -131,8 +131,15 @@ export default async function handler(req, res) {
     if (text.length > MAX_CONTENT_LENGTH) return sendErr(res, 400, '内容过长', 'invalid_request');
 
     // 账号状态：与评论一致，封禁/未验证邮箱不允许发起工单
-    const { rows: meRows } = await sql`SELECT id, status FROM Users WHERE id = ${user.id}`;
-    const me = meRows[0];
+    // 注意：这两处查库原本在 try 之外，一旦抛错就是无人记录的裸 500，现纳入保护。
+    let me;
+    try {
+      const { rows: meRows } = await sql`SELECT id, status FROM Users WHERE id = ${user.id}`;
+      me = meRows[0];
+    } catch (e) {
+      console.error('tickets:create load reporter failed:', e);
+      return sendErr(res, 500, '创建工单失败，请稍后重试', 'create_failed');
+    }
     if (!me) return sendErr(res, 401, 'Unauthorized', 'unauthorized');
     if (me.status === 'banned') return sendErr(res, 403, '账号已被封禁', 'account_banned');
     if (me.status !== 'active') return sendErr(res, 403, '邮箱未验证，暂不能发起工单', 'email_unverified');
@@ -162,7 +169,13 @@ export default async function handler(req, res) {
       if (finalTargetType === 'user' && finalTargetId === user.id) {
         return sendErr(res, 400, '不能举报自己', 'invalid_target');
       }
-      const exists = await targetExists(finalTargetType, finalTargetId);
+      let exists = false;
+      try {
+        exists = await targetExists(finalTargetType, finalTargetId);
+      } catch (e) {
+        console.error('tickets:create target check failed:', e);
+        return sendErr(res, 500, '创建工单失败，请稍后重试', 'create_failed');
+      }
       if (!exists) return sendErr(res, 404, '举报对象不存在', 'target_not_found');
 
       if (!finalSubject) {

@@ -1,7 +1,7 @@
 import { sql } from '@vercel/postgres';
 import { DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import crypto from 'crypto';
-import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl } from '../_utils/r2.js';
+import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, FILE_CDN_DOMAIN, putObject, rewritePublicUrl } from '../_utils/r2.js';
 import { verifyToken } from '../_utils/auth.js';
 import { decryptRecord, decryptRecordIfNeeded, isEncryptedRecord } from '../_utils/milracleCrypto.js';
 import { parseAsar, readFile } from '../_utils/asar.js';
@@ -51,7 +51,7 @@ function keyFromUrl(url) {
 
 async function deleteR2ObjectByUrl(url) {
   if (!url || typeof url !== 'string') return;
-  const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', process.env.FILE_CDN_DOMAIN].filter(Boolean);
+  const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', FILE_CDN_DOMAIN].filter(Boolean);
   for (const host of candidates) {
     if (url.includes(host)) {
       const key = url.split(`${host}/`)[1];
@@ -435,11 +435,22 @@ export default async function handler(req, res) {
              ORDER BY COALESCE(score, -1) DESC, created_at DESC`,
             capParams
           );
-          for (const old of all.slice(MAX_PER_CHART)) {
-            await deleteR2ObjectByUrl(old.record_url);
-            await deleteR2ObjectByUrl(old.hit_objects_url);
-            await deleteR2ObjectByUrl(old.input_trace_url);
-            await sql`DELETE FROM Replays WHERE id = ${old.id}`;
+          const stale = all.slice(MAX_PER_CHART);
+          if (stale.length) {
+            // 原实现在循环里串行 await：每条待清理记录要跑 3 次 R2 删除 + 1 次 DB 删除，
+            // 全部排队执行。改为 R2 删除并行 + DB 单条批量删除：
+            // N×(3+1) 次串行往返 → 1 轮并行 + 1 条 SQL。
+            await Promise.all(
+              stale.flatMap((old) => [
+                deleteR2ObjectByUrl(old.record_url),
+                deleteR2ObjectByUrl(old.hit_objects_url),
+                deleteR2ObjectByUrl(old.input_trace_url),
+              ])
+            );
+            await sql.query(
+              `DELETE FROM Replays WHERE id = ANY($1::int[])`,
+              [stale.map((old) => old.id)]
+            );
           }
         }
 

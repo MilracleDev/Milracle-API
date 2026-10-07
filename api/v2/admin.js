@@ -5,6 +5,7 @@ import redis from '../_utils/redis.js';
 import { verifyToken } from '../_utils/auth.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import { applyCors } from '../_utils/http.js';
+import { serverError } from '../_utils/respond.js';
 import { runBackup } from '../_utils/backup.js';
 
 // Handle all admin-related endpoints: /api/v2/admin?action=stats|users|charts
@@ -196,7 +197,7 @@ export default async function handler(req, res) {
         }
       } catch (error) {
         console.error('admin:users PUT error:', error, { body: req.body });
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'admin_user_update_failed', context: 'admin:users PUT' });
       }
     }
 
@@ -234,7 +235,7 @@ export default async function handler(req, res) {
         return res.status(200).json({ data: rows });
       } catch (error) {
         console.error('admin:charts GET error:', error, { query: req.query });
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'admin_charts_list_failed', context: 'admin:charts GET' });
       }
     }
 
@@ -261,7 +262,7 @@ export default async function handler(req, res) {
         return res.status(200).json({ message: 'Chart updated successfully' });
       } catch (error) {
         console.error('admin:charts PUT error:', error, { body: req.body });
-        return res.status(500).json({ error: error.message });
+        return serverError(res, error, { code: 'admin_chart_update_failed', context: 'admin:charts PUT' });
       }
     }
 

@@ -5,12 +5,34 @@ import { rewriteUrlsInObject } from '../_utils/r2.js';
 import logger from '../_utils/logger.js';
 import localCache from '../_utils/localCache.js';
 import { CHARTS_CACHE_VERSION, chartDetailCacheKey, invalidateChartCaches } from '../_utils/chartCache.js';
-import { recordAuditLog } from '../_utils/auditLog.js';
 
 // Handle all charts-related endpoints: /api/v2/charts?action=list|detail|delete&id=...
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
+import { serverError } from '../_utils/respond.js';
 
+
+// chartlikes 表是否存在：进程内只确认一次。
+// 原实现在每次 detail/like 请求都查一遍 information_schema，而每次 sql`` 都要新建
+// 一条 neon 连接，等于为「表在不在」这个几乎恒定的事实付了一次完整往返。
+// 用 Promise 记忆化，失败按「不存在」处理（调用方已有默认值兜底）。
+let __chartLikesTableExists = null;
+function chartLikesTableExists() {
+  if (__chartLikesTableExists === null) {
+    __chartLikesTableExists = sql`
+      SELECT EXISTS (
+        SELECT FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'chartlikes'
+      ) AS exists
+    `
+      .then((r) => !!(r.rows && r.rows[0] && r.rows[0].exists))
+      .catch((e) => {
+        console.warn('chartlikes existence check failed:', e && e.message ? e.message : e);
+        return false;
+      });
+  }
+  return __chartLikesTableExists;
+}
 
 function normalizeChartRow(row) {
   if (!row || typeof row !== 'object') return row;
@@ -156,9 +178,11 @@ export default async function handler(req, res) {
 
       const cache = (await import('../_utils/cache.js')).default;
       const localCache = (await import('../_utils/localCache.js')).default;
+      // 缓存键必须包含 status：否则 ?status=pending 与默认（approved）会共用同一份缓存，
+      // 审核端会拿到错误的列表数据。
       const cacheKey = currentUser
-        ? redis.key(`charts:list:${CHARTS_CACHE_VERSION}:${currentUser.id}:${currentUser.role}:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:${page}:${limit}`)
-        : redis.key(`charts:list:${CHARTS_CACHE_VERSION}:public:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:${page}:${limit}`);
+        ? redis.key(`charts:list:${CHARTS_CACHE_VERSION}:${currentUser.id}:${currentUser.role}:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:status:${statusQuery || 'default'}:${page}:${limit}`)
+        : redis.key(`charts:list:${CHARTS_CACHE_VERSION}:public:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:status:${statusQuery || 'default'}:${page}:${limit}`);
 
       try {
         // Try fast local cache first
@@ -207,7 +231,8 @@ export default async function handler(req, res) {
         const dbMs = Date.now() - dbStart;
         logger.info(`[timing:phase] charts db_query ${cacheKey} ${dbMs}ms`);
 
-        try { await cache.set(cacheKey, rows); try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ } } catch (e) { console.warn('Cache set failed for', cacheKey, e && e.message ? e.message : e); }
+        // 显式 TTL：默认 DEFAULT_TTL 为 24h，列表缓存过久会在失效逻辑漏掉时长期返回脏数据。
+        try { await cache.set(cacheKey, rows, 300); try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ } } catch (e) { console.warn('Cache set failed for', cacheKey, e && e.message ? e.message : e); }
 
         normalizeChartRows(rows);
         rows.forEach(rewriteUrlsInObject);
@@ -329,38 +354,26 @@ export default async function handler(req, res) {
       }
 
       // Get like count and check if current user has liked
-      // Check if chartlikes table exists first
       try {
-        const { rows: tableCheck } = await sql`
-          SELECT EXISTS (
-            SELECT FROM information_schema.tables 
-            WHERE table_schema = 'public' 
-            AND table_name = 'chartlikes'
-          ) as exists
-        `;
-        
-        if (tableCheck[0]?.exists) {
-          const { rows: likeCountRows } = await sql`
-            SELECT COUNT(*) as count FROM chartlikes WHERE chart_id = ${id}
+        if (await chartLikesTableExists()) {
+          // 点赞数 + 当前用户是否点赞合并成一条查询：
+          // 驱动里每次 sql`` 都是一条全新 neon 连接（VercelPool.sql 每次重建客户端），
+          // 少一次往返就是实打实省一次连接建立 + 网络延迟。
+          const { rows: likeRows } = await sql`
+            SELECT
+              (SELECT COUNT(*) FROM chartlikes WHERE chart_id = ${id})::int AS like_count,
+              EXISTS (
+                SELECT 1 FROM chartlikes WHERE chart_id = ${id} AND user_id = ${currentUser ? currentUser.id : null} LIMIT 1
+              ) AS is_liked
           `;
-          chart.like_count = parseInt(likeCountRows[0]?.count || 0, 10);
-
-          // Check if current user has liked this chart
-          chart.is_liked = false;
-          if (currentUser) {
-            const { rows: likeRows } = await sql`
-              SELECT 1 FROM chartlikes WHERE chart_id = ${id} AND user_id = ${currentUser.id} LIMIT 1
-            `;
-            chart.is_liked = likeRows.length > 0;
-          }
+          chart.like_count = parseInt(likeRows[0]?.like_count || 0, 10);
+          chart.is_liked = !!(currentUser && likeRows[0]?.is_liked);
         } else {
-          // Table doesn't exist yet, set defaults
           chart.like_count = 0;
           chart.is_liked = false;
         }
       } catch (e) {
-        // If table doesn't exist or any error, set defaults
-        console.warn('chartlikes table check failed, using defaults:', e.message || e);
+        console.warn('chartlikes lookup failed, using defaults:', e && e.message ? e.message : e);
         chart.like_count = 0;
         chart.is_liked = false;
       }
@@ -470,7 +483,7 @@ export default async function handler(req, res) {
       return res.status(200).json({ data: events });
     } catch (error) {
       console.error('charts:history error', error);
-      return res.status(500).json({ error: error.message });
+      return serverError(res, error, { code: 'charts_history_failed', context: 'charts:history' });
     }
   }
 
@@ -509,18 +522,39 @@ export default async function handler(req, res) {
 
       // 软删除：不物理删除谱面及任何关联数据（投票/上架申请/成绩/点赞/评论全部保留），
       // 仅将 Charts.status 置为 'hidden'；隐藏谱面仅管理角色可检索/查看，可随时恢复。
-      // 事务内同步写入审计日志，任一步失败整体回滚。
-      await sql.begin(async (tx) => {
-        const { rows: updated } = await tx`
-          UPDATE Charts SET status = 'hidden'
-          WHERE id = ${id}
-          RETURNING id
-        `;
-        if (!updated || updated.length === 0) {
-          throw new Error('Chart not found');
-        }
-        await recordAuditLog(tx, id, currentUser.id, 'delete', '谱面已软删除（隐藏），保留全部关联数据');
-      });
+      //
+      // 原实现用 `sql.begin(async (tx) => ...)`，但 @vercel/postgres 底层是 neon 驱动，
+      // 根本没有 begin()：调用会直接抛 "sql.begin is not a function"，这就是删除谱面
+      // 必现 500 的根因（驱动里 VercelPool.sql 每次调用还会新建一条 neon 连接，
+      // 交互式事务在架构上也无法成立）。
+      //
+      // 改用单条 CTE 语句：UPDATE ... RETURNING + INSERT ... SELECT 在同一条 SQL 内完成，
+      // 语义等价于事务（原子、要么都做要么都不做），且只需一次网络往返。
+      const auditDetail = '谱面已软删除（隐藏），保留全部关联数据';
+      let updated;
+      try {
+        ({ rows: updated } = await sql.query(
+          `WITH updated AS (
+             UPDATE Charts SET status = 'hidden' WHERE id = $1 RETURNING id
+           )
+           INSERT INTO ChartAuditLog (chart_id, actor_id, action, detail)
+           SELECT id, $2, $3, $4 FROM updated
+           RETURNING chart_id`,
+          [id, currentUser.id, 'delete', auditDetail]
+        ));
+      } catch (e) {
+        // 42P01 = undefined_table：迁移未执行时不要让「删除谱面」整体失败，
+        // 降级为不带审计的纯更新（状态变更是主操作，审计是辅助记录）。
+        if (!(e && e.code === '42P01')) throw e;
+        console.warn('charts:delete ChartAuditLog unavailable, falling back to plain update:', e.message);
+        ({ rows: updated } = await sql.query(
+          `UPDATE Charts SET status = 'hidden' WHERE id = $1 RETURNING id`,
+          [id]
+        ));
+      }
+      if (!updated || updated.length === 0) {
+        return res.status(404).json({ error: 'Chart not found' });
+      }
 
       // Optional: Clean up associated files from R2 (commented out as it may cause issues if files are shared)
       // Note: Only delete if files are not used by other charts
@@ -580,7 +614,10 @@ export default async function handler(req, res) {
       return res.status(403).json({ error: 'Forbidden' });
     }
 
-    const { chartId, action: moderation } = req.body || {};
+    // 优先用 body 的 chartId；同时兜底 query 的 id（与 delete 分支保持一致），
+    // 避免调用方漏传 body.chartId 时直接 400（详见 ChartDetailView.moderateChart 早期实现）。
+    const { chartId: bodyChartId, action: moderation } = req.body || {};
+    const chartId = bodyChartId || id;
     if (!chartId || !moderation) {
       return res.status(400).json({ error: 'chartId and action (hide|reject|restore|re-review) are required' });
     }
@@ -602,18 +639,39 @@ export default async function handler(req, res) {
         : moderation === 're-review' ? 'pending'
         : 'approved';
 
-      // 状态变更 + 审计日志事务化：hide/reject/restore/re-review 四个动作均写入审计，
-      // 任一步失败整体回滚，避免出现状态已变但无审计记录的情况
-      await sql.begin(async (tx) => {
-        await tx`UPDATE Charts SET status = ${targetStatus} WHERE id = ${chartId}`;
-
-        // re-review：重新进入审核流程，清空该谱面历史投票，避免旧投票影响新一轮审核
-        if (moderation === 're-review') {
-          await tx`DELETE FROM ChartVotes WHERE chart_id = ${chartId}`;
+      // 状态变更 + 审计日志原子化：同样改用单条 CTE（原因见 delete，sql.begin 不存在）。
+      // re-review：重新进入审核流程，清空该谱面历史投票，避免旧投票影响新一轮审核。
+      // 注意：Postgres 保证 WITH 中的数据修改语句一定会被完整执行一次，
+      // 即使主查询没有引用它的输出，所以 cleared 不会被跳过。
+      const auditDetail = `status -> ${targetStatus}`;
+      const cteSql = `
+        WITH updated AS (
+          UPDATE Charts SET status = $1 WHERE id = $2 RETURNING id
+        )${moderation === 're-review' ? `
+        , cleared AS (
+          DELETE FROM ChartVotes WHERE chart_id = $2
+        )` : ''}
+        INSERT INTO ChartAuditLog (chart_id, actor_id, action, detail)
+        SELECT id, $3, $4, $5 FROM updated
+        RETURNING chart_id
+      `;
+      let updated;
+      try {
+        ({ rows: updated } = await sql.query(cteSql, [targetStatus, chartId, currentUser.id, moderation, auditDetail]));
+      } catch (e) {
+        if (!(e && e.code === '42P01')) throw e;
+        console.warn('charts:moderate ChartAuditLog unavailable, falling back to plain update:', e.message);
+        ({ rows: updated } = await sql.query(
+          `UPDATE Charts SET status = $1 WHERE id = $2 RETURNING id`,
+          [targetStatus, chartId]
+        ));
+        if (updated.length && moderation === 're-review') {
+          await sql.query(`DELETE FROM ChartVotes WHERE chart_id = $1`, [chartId]);
         }
-
-        await recordAuditLog(tx, chartId, currentUser.id, moderation, `status -> ${targetStatus}`);
-      });
+      }
+      if (!updated || updated.length === 0) {
+        return res.status(404).json({ error: 'Chart not found' });
+      }
 
       // Invalidate cache for charts list and detail
       try {
@@ -660,18 +718,10 @@ export default async function handler(req, res) {
     }
 
     try {
-      // Check if chartlikes table exists
-      const { rows: tableCheck } = await sql`
-        SELECT EXISTS (
-          SELECT FROM information_schema.tables 
-          WHERE table_schema = 'public' 
-          AND table_name = 'chartlikes'
-        ) as exists
-      `;
-      
-      if (!tableCheck[0]?.exists) {
-        return res.status(503).json({ 
-          error: 'Like feature not available. Please run database migration: npm run db:migrate' 
+      // 复用进程内已缓存的表存在性结果（见上方 chartLikesTableExists）
+      if (!(await chartLikesTableExists())) {
+        return res.status(503).json({
+          error: 'Like feature not available. Please run database migration: npm run db:migrate'
         });
       }
 

@@ -14,7 +14,6 @@ if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'p
 const redisUrl = typeof process !== 'undefined' && process.env ? process.env.REDIS_URL : undefined;
 if (redisUrl) {
   try {
-
     const redacted = redisUrl.replace(/:[^:@]*@/, ':REDACTED@');
     // Only log the detected Redis URL once per process (include pid to help identify multiple processes)
     if (!globalThis.__MILRACLE_REDIS_URL_LOGGED) {
@@ -28,9 +27,196 @@ const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
 let redis;
 
 function applyHelpers(client) {
-
   client.key = (k) => (keyPrefix ? `${keyPrefix}${k}` : k);
   return client;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory fallback
+//
+// 之前的两份降级实现只提供了 set/get/del/scan/ping/quit，且 set 完全忽略 'NX'，
+// 结果：
+//   1) 所有 `set(key, '1', 'EX', 30, 'NX')` 限流器永远返回 'OK' → 限流彻底失效；
+//   2) tickets 的 incr/expire、cache.js 的 zadd/zcard/zrange/zrem/pipeline 全部
+//      TypeError，只能靠调用方 try/catch 兜住，日志里刷满 "is not a function"。
+// 这里统一成一份实现，补齐业务实际用到的命令并正确实现 NX/XX 语义。
+// 注意：仅用于本地开发 / Redis 不可用时的兜底，进程间不共享，绝不能用于生产多实例。
+// ---------------------------------------------------------------------------
+function createMemoryRedis() {
+  const store = new Map();   // key -> string value
+  const expiry = new Map();  // key -> epoch ms
+  const zsets = new Map();   // key -> Map(member -> score)
+
+  const isExpired = (k) => {
+    const at = expiry.get(k);
+    if (at == null) return false;
+    if (Date.now() > at) {
+      store.delete(k);
+      expiry.delete(k);
+      return true;
+    }
+    return false;
+  };
+  const has = (k) => !isExpired(k) && store.has(k);
+
+  const armExpiry = (k, ms) => {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const deadline = Date.now() + ms;
+    expiry.set(k, deadline);
+    const timer = setTimeout(() => {
+      // 只在过期时间未被后续写入覆盖时才删除，避免误删新值
+      if (expiry.get(k) === deadline) {
+        store.delete(k);
+        expiry.delete(k);
+      }
+    }, ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  };
+
+  // set(key, value, ['EX', sec | 'PX', ms] [, 'NX' | 'XX'])
+  const set = async (key, value, ...args) => {
+    let ttlMs = null;
+    let nx = false;
+    let xx = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (typeof a !== 'string') continue;
+      const opt = a.toUpperCase();
+      if (opt === 'EX') {
+        ttlMs = Number(args[i + 1]) * 1000;
+      } else if (opt === 'PX') {
+        ttlMs = Number(args[i + 1]);
+      } else if (opt === 'EXAT') {
+        ttlMs = Number(args[i + 1]) * 1000 - Date.now();
+      } else if (opt === 'NX') {
+        nx = true;
+      } else if (opt === 'XX') {
+        xx = true;
+      }
+    }
+
+    const existed = has(key);
+    if (nx && existed) return null;   // ioredis: NX 未设置成功返回 null
+    if (xx && !existed) return null;
+
+    store.set(key, String(value));
+    expiry.delete(key);
+    if (ttlMs != null) armExpiry(key, ttlMs);
+    return 'OK';
+  };
+
+  const get = async (key) => (has(key) ? store.get(key) : null);
+
+  const del = async (...keys) => {
+    let n = 0;
+    for (const k of keys) {
+      if (store.delete(k)) n++;
+      expiry.delete(k);
+    }
+    return n;
+  };
+
+  const exists = async (...keys) => {
+    let n = 0;
+    for (const k of keys) if (has(k)) n++;
+    return n;
+  };
+
+  const incr = async (key) => {
+    const cur = has(key) ? Number(store.get(key)) : 0;
+    const next = (Number.isFinite(cur) ? cur : 0) + 1;
+    store.set(key, String(next));
+    return next;
+  };
+
+  const decr = async (key) => {
+    const cur = has(key) ? Number(store.get(key)) : 0;
+    const next = (Number.isFinite(cur) ? cur : 0) - 1;
+    store.set(key, String(next));
+    return next;
+  };
+
+  const expire = async (key, seconds) => (has(key) ? (armExpiry(key, Number(seconds) * 1000), 1) : 0);
+
+  const ttl = async (key) => {
+    if (!has(key)) return -2;
+    const at = expiry.get(key);
+    if (at == null) return -1;
+    return Math.max(0, Math.ceil((at - Date.now()) / 1000));
+  };
+
+  const mget = async (...keys) => keys.map((k) => (has(k) ? store.get(k) : null));
+
+  const zset = (key) => {
+    if (!zsets.has(key)) zsets.set(key, new Map());
+    return zsets.get(key);
+  };
+  const zadd = async (key, score, member) => {
+    const z = zset(key);
+    const isNew = !z.has(String(member));
+    z.set(String(member), Number(score));
+    return isNew ? 1 : 0;
+  };
+  const zrem = async (key, ...members) => {
+    const z = zset(key);
+    let n = 0;
+    for (const m of members) if (z.delete(String(m))) n++;
+    return n;
+  };
+  const zcard = async (key) => zset(key).size;
+  const zrange = async (key, start, stop) => {
+    const sorted = [...zset(key).entries()].sort((a, b) => a[1] - b[1]).map(([m]) => m);
+    const end = stop < 0 ? sorted.length + stop + 1 : stop + 1;
+    return sorted.slice(start, end);
+  };
+
+  // 最小 pipeline：收集命令后顺序执行，返回 [[err, result], ...]
+  const pipeline = () => {
+    const queue = [];
+    const api = {
+      // 直接透传已知命令
+      del: (...keys) => { queue.push(() => del(...keys)); return api; },
+      zrem: (key, ...members) => { queue.push(() => zrem(key, ...members)); return api; },
+      exec: async () => {
+        const out = [];
+        for (const run of queue) {
+          try {
+            out.push([null, await run()]);
+          } catch (e) {
+            out.push([e, undefined]);
+          }
+        }
+        queue.length = 0;
+        return out;
+      },
+    };
+    return api;
+  };
+
+  // ioredis: scan(cursor, 'MATCH', pattern, 'COUNT', n) -> [cursor, keys]
+  const scan = async (cursor = '0', cmd, pattern, countCmd, count) => {
+    const pat = typeof pattern === 'string' ? pattern : '*';
+    const regex = new RegExp('^' + pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+    const keys = [];
+    for (const k of store.keys()) {
+      if (has(k) && regex.test(k)) keys.push(k);
+    }
+    return ['0', keys];
+  };
+
+  const keys = async (pattern = '*') => {
+    const [, found] = await scan('0', 'MATCH', pattern, 'COUNT', 1000);
+    return found;
+  };
+
+  return {
+    set, get, del, exists, incr, decr, expire, ttl, mget,
+    zadd, zrem, zcard, zrange,
+    pipeline, scan, keys,
+    ping: async () => 'PONG',
+    quit: async () => null,
+    get status() { return 'ready'; },
+  };
 }
 
 // 稳定导出门面：所有调用方经此访问「当前客户端」。
@@ -47,7 +233,6 @@ const redisFacade = new Proxy({}, {
 });
 
 if (redisUrl && redisUrl !== 'database_provisioning_in_progress') {
-
   const isDev = typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production';
 
   // Reuse a single client across module reloads / HMR (helps avoid duplicate connections)
@@ -81,7 +266,6 @@ if (redisUrl && redisUrl !== 'database_provisioning_in_progress') {
     };
 
     if (tlsEnabled) redisOptions.tls = {};
-
 
     globalThis.__milracle_redis_client = new Redis(redisUrl, redisOptions);
 
@@ -194,85 +378,14 @@ if (redisUrl && redisUrl !== 'database_provisioning_in_progress') {
 
       } catch (e) {
         console.warn('Redis ping failed at startup, switching to in-memory fallback:', e && e.message ? e.message : e);
-
-        const store = new Map();
-        redis = {
-          set: async (key, value, mode, duration) => {
-            store.set(key, value);
-            if (mode === 'EX' && typeof duration === 'number') {
-              setTimeout(() => store.delete(key), duration * 1000);
-            }
-            return 'OK';
-          },
-          get: async (key) => store.get(key),
-          del: async (...keys) => {
-            let deleted = 0;
-            for (const k of keys) {
-              if (store.delete(k)) deleted++;
-            }
-            return deleted;
-          },
-          // eslint-disable-next-line no-unused-vars -- in-memory scan stub mirrors ioredis signature; only pattern is used
-          scan: async (cursor = '0', cmd, pattern) => {
-            const keys = [];
-            const pat = typeof pattern === 'string' ? pattern : '*';
-            const regex = new RegExp('^' + pat.replace(/\*/g, '.*') + '$');
-            for (const k of store.keys()) {
-              if (regex.test(k)) keys.push(k);
-            }
-            return ['0', keys];
-          },
-          ping: async () => 'PONG',
-          quit: async () => null,
-        };
+        redis = createMemoryRedis();
         applyHelpers(redis);
       }
     })();
   }
 } else {
   console.warn('Redis URL not configured or provisioning. Using in-memory fallback (NOT FOR PRODUCTION).');
-
-
-
-
-  const store = new Map();
-  redis = {
-
-    set: async (key, value, mode, duration) => {
-      store.set(key, value);
-      if (mode === 'EX' && typeof duration === 'number') {
-        setTimeout(() => store.delete(key), duration * 1000);
-      }
-      return 'OK';
-    },
-    get: async (key) => store.get(key),
-
-    del: async (...keys) => {
-      let deleted = 0;
-      for (const k of keys) {
-        if (store.delete(k)) deleted++;
-      }
-      return deleted;
-    },
-
-
-    // eslint-disable-next-line no-unused-vars -- in-memory scan stub mirrors ioredis signature; only pattern is used
-    scan: async (cursor = '0', cmd, pattern) => {
-
-      const keys = [];
-      const pat = typeof pattern === 'string' ? pattern : '*';
-
-      const regex = new RegExp('^' + pat.replace(/\*/g, '.*') + '$');
-      for (const k of store.keys()) {
-        if (regex.test(k)) keys.push(k);
-      }
-      return ['0', keys];
-    },
-
-    ping: async () => 'PONG',
-    quit: async () => null,
-  };
-
+  redis = createMemoryRedis();
   applyHelpers(redis);
 }
 

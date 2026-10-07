@@ -1,7 +1,7 @@
 import { sql } from '@vercel/postgres';
 import redis from '../_utils/redis.js';
 import { DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
-import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl, getPresignedPutUrl } from '../_utils/r2.js';
+import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, FILE_CDN_DOMAIN, putObject, rewritePublicUrl, getPresignedPutUrl } from '../_utils/r2.js';
 import { verifyToken } from '../_utils/auth.js';
 import jwt from 'jsonwebtoken';
 import { JWT_SECRET } from '../_utils/config.js';
@@ -121,7 +121,7 @@ export default async function handler(req, res) {
 
       // Normalize key: accept full URLs from legacy host, CDN, or plain keys
       let key = avatarUrl;
-      const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', process.env.FILE_CDN_DOMAIN].filter(Boolean);
+      const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', FILE_CDN_DOMAIN].filter(Boolean);
       for (const host of candidates) {
         if (typeof key === 'string' && key.startsWith(host + '/')) {
           key = key.slice(host.length + 1);
@@ -210,7 +210,7 @@ export default async function handler(req, res) {
         const { rows } = await sql`SELECT avatar_url FROM Users WHERE id = ${userId}`;
         if (rows.length > 0 && rows[0].avatar_url) {
           const oldUrl = rows[0].avatar_url;
-          const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', process.env.FILE_CDN_DOMAIN].filter(Boolean);
+          const candidates = [R2_PUBLIC_DOMAIN, 'https://file.starsriverorg.cn', 'http://file.starsriverorg.cn', FILE_CDN_DOMAIN].filter(Boolean);
           for (const host of candidates) {
             if (oldUrl.includes(host)) {
               const oldKey = oldUrl.split(`${host}/`)[1];
@@ -736,7 +736,7 @@ export default async function handler(req, res) {
         ContentType: file.mimetype || 'application/octet-stream',
       });
 
-      const url = `${process.env.R2_PUBLIC_DOMAIN}/${key}`;
+      const url = `${R2_PUBLIC_DOMAIN}/${key}`;
 
 
       const v = fields.allow_ai_learning?.[0];

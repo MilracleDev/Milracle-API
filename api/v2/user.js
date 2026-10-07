@@ -722,21 +722,23 @@ export default async function handler(req, res) {
               const userResult = await sql`
                 SELECT id, username, avatar_url, bio, created_at, milkloud_id,
                   (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
+                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
+                  EXISTS (
+                    SELECT 1 FROM Follows f WHERE f.follower_id = ${currentUserId} AND f.following_id = Users.id
+                  ) AS is_following
                 FROM Users
                 WHERE id = ${id}
               `;
               if (userResult.rows.length) {
                 const user = userResult.rows[0];
-                if (currentUserId) {
-                  const { rows: existsRows } = await sql`SELECT 1 FROM Follows WHERE follower_id = ${currentUserId} AND following_id = ${id} LIMIT 1`;
-                  user.is_following = existsRows.length > 0;
-                } else {
-                  user.is_following = false;
-                }
-                const chartsResult = await sql`
-                  SELECT * FROM Charts WHERE uploader_id = ${id}${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100
-                `;
+                user.is_following = !!user.is_following;
+                // 注意：@vercel/postgres 的 sql 模板标签会把每个 ${} 都当成绑定参数，
+                // 不支持拼接 SQL 片段（会把片段变成 $2，导致 `uploader_id = $1$2` 语法错误）。
+                // 条件片段必须用 sql.query 显式传参拼接。
+                const chartsResult = await sql.query(
+                  `SELECT * FROM Charts WHERE uploader_id = $1${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100`,
+                  [id]
+                );
                 rewriteUrlsInObject(user);
                 chartsResult.rows.forEach(rewriteUrlsInObject);
                 const fresh = { data: { ...user, charts: chartsResult.rows } };
@@ -753,10 +755,15 @@ export default async function handler(req, res) {
       }
 
       const payload = await cache.fetchOrSet(cacheKey, async () => {
+        // is_following 合并进主查询（EXISTS 子查询），省掉一次独立往返；
+        // currentUserId 为 null 时 EXISTS 自然为 false，与原先行为一致。
         const userResult = await sql`
           SELECT id, username, avatar_url, bio, created_at, milkloud_id,
             (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
+            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
+            EXISTS (
+              SELECT 1 FROM Follows f WHERE f.follower_id = ${currentUserId} AND f.following_id = Users.id
+            ) AS is_following
           FROM Users
           WHERE id = ${id}
         `;
@@ -764,17 +771,13 @@ export default async function handler(req, res) {
         if (userResult.rows.length === 0) return null;
 
         const user = userResult.rows[0];
+        user.is_following = !!user.is_following;
 
-        if (currentUserId) {
-          const { rows: existsRows } = await sql`SELECT 1 FROM Follows WHERE follower_id = ${currentUserId} AND following_id = ${id} LIMIT 1`;
-          user.is_following = existsRows.length > 0;
-        } else {
-          user.is_following = false;
-        }
-
-        const chartsResult = await sql`
-          SELECT * FROM Charts WHERE uploader_id = ${id}${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100
-        `;
+        // 同上：条件片段走 sql.query，避免模板标签把片段参数化造成语法错误。
+        const chartsResult = await sql.query(
+          `SELECT * FROM Charts WHERE uploader_id = $1${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100`,
+          [id]
+        );
 
         // Rewrite URLs
         rewriteUrlsInObject(user);

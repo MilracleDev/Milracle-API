@@ -17,22 +17,33 @@ if (fs.existsSync(localEnvPath)) {
   dotenv.config();
 }
 
+// Some platforms inject env values verbatim (Vercel dashboard vars do NOT go
+// through dotenv, which is the only thing that would otherwise trim them).
+// A single trailing space in a URL silently breaks every generated link and
+// every `startsWith(host + '/')` prefix strip, so normalize URL-ish vars once.
+const envTrim = (v) => (typeof v === 'string' ? v.trim() : v);
+
+const R2_ACCOUNT_ID = envTrim(process.env.R2_ACCOUNT_ID);
+const R2_ACCESS_KEY_ID = envTrim(process.env.R2_ACCESS_KEY_ID);
+const R2_SECRET_ACCESS_KEY = envTrim(process.env.R2_SECRET_ACCESS_KEY);
+
 export const r2 = new S3Client({
   region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
   credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+    accessKeyId: R2_ACCESS_KEY_ID,
+    secretAccessKey: R2_SECRET_ACCESS_KEY,
   },
 });
 
 // Warn if R2 env variables are missing which will cause Forbidden errors from R2
-if (!process.env.R2_ACCOUNT_ID || !process.env.R2_ACCESS_KEY_ID || !process.env.R2_SECRET_ACCESS_KEY) {
+if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY) {
   console.warn('R2 credentials or account ID appear to be missing. If you see Forbidden errors, check your R2 environment variables (.env or deployment settings).');
 }
 
-export const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME;
-export const R2_PUBLIC_DOMAIN = process.env.R2_PUBLIC_DOMAIN;
+export const R2_BUCKET_NAME = envTrim(process.env.R2_BUCKET_NAME);
+export const R2_PUBLIC_DOMAIN = envTrim(process.env.R2_PUBLIC_DOMAIN);
+export const FILE_CDN_DOMAIN = envTrim(process.env.FILE_CDN_DOMAIN);
 
 // Issue a time-limited presigned PUT URL so the browser can upload an object
 // directly to R2 without going through the Vercel function body (which is
@@ -71,11 +82,11 @@ export async function putObject(params) {
 // Runtime URL rewriting helper: if FILE_CDN_DOMAIN is set, replace known R2 public domains with the CDN domain for responses
 export function rewritePublicUrl(url) {
   if (!url || typeof url !== 'string') return url;
-  const cdn = process.env.FILE_CDN_DOMAIN;
+  const cdn = FILE_CDN_DOMAIN;
   if (!cdn) return url;
 
   const candidates = new Set();
-  if (process.env.R2_PUBLIC_DOMAIN) candidates.add(process.env.R2_PUBLIC_DOMAIN);
+  if (R2_PUBLIC_DOMAIN) candidates.add(R2_PUBLIC_DOMAIN);
   candidates.add('https://file.starsriverorg.cn');
   candidates.add('http://file.starsriverorg.cn');
 
