@@ -1264,6 +1264,14 @@ export default async function handler(req, res) {
         `;
         const user = updated[0];
         rewriteUrlsInObject(user);
+        // 绑定成功后失效 users:get/users:detail 缓存（含 viewer 维度），避免设置页拉到旧数据覆盖 localStorage
+        try {
+          const cache = (await import('../_utils/cache.js')).default;
+          const localCache = (await import('../_utils/localCache.js')).default;
+          await cache.invalidatePattern(`users:get:${me.id}:*`);
+          await cache.invalidatePattern(`users:detail:${me.id}:*`);
+          try { localCache.delPrefix('users:'); } catch { /* best-effort: ignore */ }
+        } catch (e) { console.warn('Cache invalidate after github bind failed', e && e.message ? e.message : e); }
         return res.status(200).json({ message: 'GitHub 绑定成功', bound: true, user, data: user });
       }
 
@@ -1322,6 +1330,15 @@ export default async function handler(req, res) {
         account = createdRows[0];
         createdNew = true;
       }
+
+      // 邮箱关联/新注册绑定后同样失效 users:get 缓存（含 viewer 维度）
+      try {
+        const cache = (await import('../_utils/cache.js')).default;
+        const localCache = (await import('../_utils/localCache.js')).default;
+        await cache.invalidatePattern(`users:get:${account.id}:*`);
+        await cache.invalidatePattern(`users:detail:${account.id}:*`);
+        try { localCache.delPrefix('users:'); } catch { /* best-effort: ignore */ }
+      } catch (e) { console.warn('Cache invalidate after github link failed', e && e.message ? e.message : e); }
 
       if (account.status === 'banned') {
         return sendClientError(res, 403, '您的账号已被封禁，无法登录', 'account_banned');
