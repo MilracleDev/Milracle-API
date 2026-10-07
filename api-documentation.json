@@ -46,8 +46,8 @@
   "paths": {
     "/api/v2/auth": {
       "get": {
-        "description": "重定向认证操作，包括 Milkloud OIDC 登录与回调。Milkloud 回调会规范化头像 URL；仅当用户当前头像为空/默认头像或已是 Milkloud 头像时同步 Milkloud 头像，避免覆盖用户上传的本地头像。",
-        "summary": "重定向认证操作 (OIDC / OAuth2 回调)",
+        "description": "重定向认证操作，包括 Milkloud OIDC 登录与回调、GitHub OAuth 授权跳转与回调。Milkloud 回调会规范化头像 URL；仅当用户当前头像为空/默认头像或已是 Milkloud 头像时同步 Milkloud 头像，避免覆盖用户上传的本地头像。GitHub OAuth：action=github-login 生成一次性 state（Redis 10 分钟 + HttpOnly Cookie github_state 兜底），302 跳转 https://github.com/login/oauth/authorize（scope=read:user user:email，allow_signup=true）；action=github-callback 为 GET 容错分支：当 GitHub App 后台把回调 URL 误配到本 API 端点时，GitHub 会以 GET 302 到此处，服务端校验 state 后转发到前端回调页（携带 code+state，不消费 state），由前端以 POST 继续正常交换流程。",
+        "summary": "重定向认证操作 (OIDC / GitHub OAuth 回调)",
         "tags": [
           "认证 (Auth)"
         ],
@@ -55,7 +55,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "milkloud-login: 重定向至 Milkloud 认证页。milkloud-callback: 接收 OIDC 回调 code 并由于后端处理。",
+            "description": "milkloud-login: 重定向至 Milkloud 认证页。milkloud-callback: 接收 OIDC 回调 code 并由于后端处理。github-login: 生成一次性 state 并 302 跳转 GitHub 授权页（OAuth2 Authorization Code 流程）。github-callback: GET 容错入口，校验 state 后 302 转发到前端回调页（携带 code+state），缺 code/state 或 state 校验失败返回 405。",
             "required": true,
             "schema": {
               "type": "string",
@@ -63,14 +63,16 @@
                 "milkloud-login",
                 "milkloud-callback",
                 "oauth-authorize",
-                "oauth-token"
+                "oauth-token",
+                "github-login",
+                "github-callback"
               ]
             }
           },
           {
             "name": "code",
             "in": "query",
-            "description": "授权码，用于 milkloud-callback",
+            "description": "授权码。用于 milkloud-callback；github-callback GET 容错分支也携带 code 转发到前端。",
             "required": false,
             "schema": {
               "type": "string"
@@ -79,7 +81,7 @@
           {
             "name": "state",
             "in": "query",
-            "description": "防伪随机码",
+            "description": "防伪随机码。github-login 生成并写入 Redis+Cookie；github-callback 校验 state 后转发。",
             "required": false,
             "schema": {
               "type": "string"
@@ -113,14 +115,31 @@
             }
           },
           "302": {
-            "description": "重定向至外部提供商 (action=milkloud-login)"
+            "description": "重定向至外部提供商。action=milkloud-login 跳转 Milkloud 认证页；action=github-login 跳转 GitHub 授权页；action=github-callback（GET 容错）302 转发到前端回调页并附带 code+state。"
+          },
+          "405": {
+            "description": "Method Not Allowed。github-callback 收到 GET 但缺少 code/state，或 state 校验失败（Redis/Cookie 均未命中）。"
+          },
+          "500": {
+            "description": "Internal Server Error。GitHub 登录暂未配置（clientId/clientSecret 缺失），错误码 github_not_configured。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "GitHub 登录暂未配置",
+                  "code": "github_not_configured"
+                }
+              }
+            }
           }
         }
       },
       "post": {
         "summary": "认证操作",
         "deprecated": false,
-        "description": "根据 action 执行认证与账号生命周期相关操作：login（用户名或邮箱+密码登录）、register（注册并进入待激活）、verify（发送邮箱验证码）、activate（验证码激活账号）、reset-password（单动作密码重置：仅传 email 发送重置码；传 email+code+newPassword 完成重置）、logout、refresh，以及 Milkloud OIDC 登录。",
+        "description": "根据 action 执行认证与账号生命周期相关操作：login（用户名或邮箱+密码登录）、register（注册并进入待激活）、verify（发送邮箱验证码）、activate（验证码激活账号）、reset-password（单动作密码重置：仅传 email 发送重置码；传 email+code+newPassword 完成重置）、logout、refresh，以及 Milkloud OIDC 登录与 GitHub OAuth 回调（github-callback）。",
         "tags": [
           "认证 (Auth)"
         ],
@@ -128,7 +147,7 @@
           {
             "name": "action",
             "in": "query",
-            "description": "操作类型。login=登录，logout=登出（可传 refreshToken 以撤销），refresh=用 Refresh Token 换取新的 Access Token，register=注册，verify=发送验证码，reset-password=密码重置（单动作，见请求体说明），activate=激活账号（用验证码），milkloud-login=发起 Milkloud 登录，milkloud-callback=Milkloud OIDC 回调",
+            "description": "操作类型。login=登录，logout=登出（可传 refreshToken 以撤销），refresh=用 Refresh Token 换取新的 Access Token，register=注册，verify=发送验证码，reset-password=密码重置（单动作，见请求体说明），activate=激活账号（用验证码），milkloud-login=发起 Milkloud 登录，milkloud-callback=Milkloud OIDC 回调，github-login=发起 GitHub 授权跳转，github-callback=GitHub OAuth 回调（交换 token、登录/自动注册/绑定）",
             "required": true,
             "schema": {
               "type": "string",
@@ -143,7 +162,9 @@
                 "milkloud-login",
                 "milkloud-callback",
                 "oauth-authorize",
-                "oauth-token"
+                "oauth-token",
+                "github-login",
+                "github-callback"
               ]
             }
           }
@@ -278,6 +299,24 @@
                       "refreshToken"
                     ],
                     "description": "刷新 Access Token (action=refresh)。提交有效的 Refresh Token，服务端会验证并轮换（旧 token 立即失效），返回新的 Access Token 与 Refresh Token 对。"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "type": "string",
+                        "description": "GitHub 授权码（从授权回调 URL 获取）"
+                      },
+                      "state": {
+                        "type": "string",
+                        "description": "github-login 下发的 state，用于防 CSRF：Redis 一次性校验优先，Cookie（github_state）兜底"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "state"
+                    ],
+                    "description": "GitHub OAuth 回调 (action=github-callback)。校验 state 后以 code 向 GitHub 换取 access_token，再获取用户信息。未登录：已绑定 github_id 则直接登录；按邮箱关联已有账号并绑定；否则以 GitHub 邮箱自动注册（created=true）。已登录（Authorization 携带本站 JWT）：绑定当前账号（bound=true）。流程开始前需先访问 GET /api/v2/auth?action=github-login 获取 GitHub 授权页跳转与 state。"
                   }
                 ]
               }
@@ -287,7 +326,7 @@
         },
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功。github-callback：未登录场景返回 { token, refreshToken, user, created }（created 表示是否自动注册）；已登录绑定场景返回 { message, bound: true, user }。",
             "content": {
               "application/json": {
                 "schema": {
@@ -322,6 +361,14 @@
                     "messageId": {
                       "type": "string",
                       "description": "Message ID from mailer if available"
+                    },
+                    "created": {
+                      "type": "boolean",
+                      "description": "github-callback 自动注册标记：true=本次新建账号，false=已有账号登录/关联"
+                    },
+                    "bound": {
+                      "type": "boolean",
+                      "description": "github-callback 已登录绑定场景：true=GitHub 已绑定当前账号"
                     }
                   },
                   "example": {
@@ -361,7 +408,7 @@
             "headers": {}
           },
           "400": {
-            "description": "请求参数错误",
+            "description": "请求参数错误。GitHub 相关错误码：invalid_request（github-callback 缺 code/state）、invalid_oauth_state（state 校验失败）、github_token_exchange_failed（code 换 access_token 失败）、github_email_missing（GitHub 账号无可用邮箱，无法自动创建账号）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -391,7 +438,7 @@
             "headers": {}
           },
           "403": {
-            "description": "Forbidden（如邮箱未验证、账号封禁；或需要管理员权限的操作）。错误体统一为 { error, code }。",
+            "description": "Forbidden（如邮箱未验证、账号封禁；或需要管理员权限的操作）。错误体统一为 { error, code }。GitHub 场景：account_banned（GitHub 登录/绑定时账号已被封禁）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -434,7 +481,7 @@
             "headers": {}
           },
           "500": {
-            "description": "Internal Server Error。错误体为 { error, code }：生产环境不回显内部错误详情（error 为面向用户的公网文案，如“登录失败，请稍后重试”；code 为机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed）。",
+            "description": "Internal Server Error。错误体为 { error, code }：生产环境不回显内部错误详情（error 为面向用户的公网文案，如“登录失败，请稍后重试”；code 为机器可读错误码，如 login_failed / refresh_failed / register_failed / password_compare_failed）。GitHub 场景：github_schema_missing（数据库未执行 33 号迁移，缺 github_id/github_username 列）、github_callback_failed（回调处理异常）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -447,6 +494,34 @@
               }
             },
             "headers": {}
+          },
+          "409": {
+            "description": "Conflict。该 GitHub 账号已绑定其他 Milracle 账号（github_already_bound），或邮箱对应的账号已绑定其他 GitHub 账号。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "该 GitHub 账号已绑定其他 Milracle 账号",
+                  "code": "github_already_bound"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Bad Gateway。GitHub 上游错误：github_upstream_error（token 交换/用户信息请求异常）、github_userinfo_failed（获取 GitHub 用户信息失败）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "获取 GitHub 用户信息失败",
+                  "code": "github_userinfo_failed"
+                }
+              }
+            }
           }
         },
         "security": []
@@ -579,130 +654,198 @@
                           "type": "array",
                           "description": "action=list 返回谱面列表行",
                           "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer"
-                          },
-                          "title": {
-                            "type": "string"
-                          },
-                          "artist": {
-                            "type": "string"
-                          },
-                          "charter": {
-                            "type": "string"
-                          },
-                          "difficulty": {
-                            "type": "string"
-                          },
-                          "level": {
-                            "type": "string"
-                          },
-                          "bpm": {
-                            "type": "string"
-                          },
-                          "cover_url": {
-                            "type": "string"
-                          },
-                          "chart_url": {
-                            "type": [
-                              "string",
-                              "null"
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "integer"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "artist": {
+                                "type": "string"
+                              },
+                              "charter": {
+                                "type": "string"
+                              },
+                              "difficulty": {
+                                "type": "string"
+                              },
+                              "level": {
+                                "type": "string"
+                              },
+                              "bpm": {
+                                "type": "string"
+                              },
+                              "cover_url": {
+                                "type": "string"
+                              },
+                              "chart_url": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "meta_url": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "谱面团包 meta.json 的独立公开 URL。存量迁移前的谱面可能为 null。"
+                              },
+                              "extra_url": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "谱面团包 extra.json 的独立公开 URL（zip 内含 extra.json 时才有）。list 行通常为 null。"
+                              },
+                              "assets_manifest": {
+                                "type": "array",
+                                "description": "包内全部资源清单（list 行通常为空数组，detail 才有完整内容）。",
+                                "items": {
+                                  "$ref": "#/components/schemas/ChartAsset"
+                                }
+                              },
+                              "audio_url": {
+                                "type": "string"
+                              },
+                              "allow_ai_learning": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "是否允许 AI 学习使用该谱面（默认 false）"
+                              },
+                              "created_at": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string"
+                              },
+                              "uploader_id": {
+                                "type": "integer"
+                              },
+                              "uploader_name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "title",
+                              "artist",
+                              "charter",
+                              "difficulty",
+                              "level",
+                              "bpm",
+                              "cover_url",
+                              "chart_url",
+                              "meta_url",
+                              "audio_url",
+                              "allow_ai_learning",
+                              "created_at",
+                              "status",
+                              "uploader_id",
+                              "uploader_name"
                             ]
-                          },
-                          "meta_url": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "description": "谱面团包 meta.json 的独立公开 URL。存量迁移前的谱面可能为 null。"
-                          },
-                          "extra_url": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "description": "谱面团包 extra.json 的独立公开 URL（zip 内含 extra.json 时才有）。list 行通常为 null。"
-                          },
-                          "assets_manifest": {
-                            "type": "array",
-                            "description": "包内全部资源清单（list 行通常为空数组，detail 才有完整内容）。",
-                            "items": {
-                              "$ref": "#/components/schemas/ChartAsset"
-                            }
-                          },
-                          "audio_url": {
-                            "type": "string"
-                          },
-                          "allow_ai_learning": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "是否允许 AI 学习使用该谱面（默认 false）"
-                          },
-                          "created_at": {
-                            "type": "string"
-                          },
-                          "status": {
-                            "type": "string"
-                          },
-                          "uploader_id": {
-                            "type": "integer"
-                          },
-                          "uploader_name": {
-                            "type": "string"
                           }
                         },
-                        "required": [
-                          "id",
-                          "title",
-                          "artist",
-                          "charter",
-                          "difficulty",
-                          "level",
-                          "bpm",
-                          "cover_url",
-                          "chart_url",
-                          "meta_url",
-                          "audio_url",
-                          "allow_ai_learning",
-                          "created_at",
-                          "status",
-                          "uploader_id",
-                          "uploader_name"
-                        ]
-                      }
-                    },
                         {
                           "type": "object",
                           "description": "action=detail 返回单个谱面详情对象（Chart 字段 + detail 专属字段）",
                           "properties": {
-                            "id": { "type": "integer" },
-                            "title": { "type": "string" },
-                            "artist": { "type": "string" },
-                            "charter": { "type": "string" },
-                            "difficulty": { "type": "string" },
-                            "level": { "type": "string" },
-                            "bpm": { "type": "string" },
-                            "cover_url": { "type": "string" },
-                            "chart_url": { "type": ["string", "null"] },
-                            "meta_url": { "type": ["string", "null"] },
-                            "extra_url": { "type": ["string", "null"] },
-                            "assets_manifest": { "type": "array", "items": { "$ref": "#/components/schemas/ChartAsset" } },
-                            "file_url": { "type": ["string", "null"] },
-                            "audio_url": { "type": "string" },
-                            "uploader_id": { "type": "integer" },
-                            "uploader_name": { "type": "string" },
-                            "uploader_avatar": { "type": "string" },
-                            "status": { "type": "string" },
-                            "description": { "type": "string" },
-                            "play_count": { "type": "integer" },
-                            "like_count": { "type": "integer" },
-                            "published": { "type": "boolean" },
-                            "offset_val": { "type": "number" },
-                            "is_liked": { "type": "boolean" },
-                            "allow_ai_learning": { "type": "boolean" },
-                            "created_at": { "type": "string", "format": "date-time" }
+                            "id": {
+                              "type": "integer"
+                            },
+                            "title": {
+                              "type": "string"
+                            },
+                            "artist": {
+                              "type": "string"
+                            },
+                            "charter": {
+                              "type": "string"
+                            },
+                            "difficulty": {
+                              "type": "string"
+                            },
+                            "level": {
+                              "type": "string"
+                            },
+                            "bpm": {
+                              "type": "string"
+                            },
+                            "cover_url": {
+                              "type": "string"
+                            },
+                            "chart_url": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "meta_url": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "extra_url": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "assets_manifest": {
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/components/schemas/ChartAsset"
+                              }
+                            },
+                            "file_url": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "audio_url": {
+                              "type": "string"
+                            },
+                            "uploader_id": {
+                              "type": "integer"
+                            },
+                            "uploader_name": {
+                              "type": "string"
+                            },
+                            "uploader_avatar": {
+                              "type": "string"
+                            },
+                            "status": {
+                              "type": "string"
+                            },
+                            "description": {
+                              "type": "string"
+                            },
+                            "play_count": {
+                              "type": "integer"
+                            },
+                            "like_count": {
+                              "type": "integer"
+                            },
+                            "published": {
+                              "type": "boolean"
+                            },
+                            "offset_val": {
+                              "type": "number"
+                            },
+                            "is_liked": {
+                              "type": "boolean"
+                            },
+                            "allow_ai_learning": {
+                              "type": "boolean"
+                            },
+                            "created_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
                           }
                         },
                         {
@@ -711,11 +854,28 @@
                           "items": {
                             "type": "object",
                             "properties": {
-                              "type": { "type": "string", "description": "事件类型：upload / audit 等" },
-                              "ts": { "type": "string", "format": "date-time" },
-                              "actor_id": { "type": "integer" },
-                              "actor_name": { "type": ["string", "null"] },
-                              "detail": { "type": "object", "description": "事件附加信息（type='audit' 时含 action/detail 等）", "additionalProperties": true }
+                              "type": {
+                                "type": "string",
+                                "description": "事件类型：upload / audit 等"
+                              },
+                              "ts": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "actor_id": {
+                                "type": "integer"
+                              },
+                              "actor_name": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "detail": {
+                                "type": "object",
+                                "description": "事件附加信息（type='audit' 时含 action/detail 等）",
+                                "additionalProperties": true
+                              }
                             }
                           }
                         }
@@ -1003,15 +1163,35 @@
                           "items": {
                             "type": "object",
                             "properties": {
-                              "id": { "type": "integer" },
-                              "score": { "type": "integer" },
-                              "acc": { "type": "number", "format": "float" },
-                              "rank": { "type": "string" },
-                              "reality": { "type": "number" },
-                              "achievement": { "type": "string" },
-                              "created_at": { "type": "string", "format": "date-time" },
-                              "username": { "type": "string" },
-                              "chart_title": { "type": "string" }
+                              "id": {
+                                "type": "integer"
+                              },
+                              "score": {
+                                "type": "integer"
+                              },
+                              "acc": {
+                                "type": "number",
+                                "format": "float"
+                              },
+                              "rank": {
+                                "type": "string"
+                              },
+                              "reality": {
+                                "type": "number"
+                              },
+                              "achievement": {
+                                "type": "string"
+                              },
+                              "created_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "username": {
+                                "type": "string"
+                              },
+                              "chart_title": {
+                                "type": "string"
+                              }
                             }
                           }
                         },
@@ -1021,13 +1201,29 @@
                           "items": {
                             "type": "object",
                             "properties": {
-                              "score": { "type": "integer" },
-                              "acc": { "type": "number", "format": "float" },
-                              "rank": { "type": "string" },
-                              "reality": { "type": "number" },
-                              "achievement": { "type": "string" },
-                              "username": { "type": "string" },
-                              "created_at": { "type": "string", "format": "date-time" }
+                              "score": {
+                                "type": "integer"
+                              },
+                              "acc": {
+                                "type": "number",
+                                "format": "float"
+                              },
+                              "rank": {
+                                "type": "string"
+                              },
+                              "reality": {
+                                "type": "number"
+                              },
+                              "achievement": {
+                                "type": "string"
+                              },
+                              "username": {
+                                "type": "string"
+                              },
+                              "created_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              }
                             }
                           }
                         },
@@ -1037,15 +1233,35 @@
                           "items": {
                             "type": "object",
                             "properties": {
-                              "id": { "type": "integer" },
-                              "score": { "type": "integer" },
-                              "acc": { "type": "number", "format": "float" },
-                              "rank": { "type": "string" },
-                              "reality": { "type": "number" },
-                              "achievement": { "type": "string" },
-                              "created_at": { "type": "string", "format": "date-time" },
-                              "chart_title": { "type": "string" },
-                              "cover_url": { "type": "string" }
+                              "id": {
+                                "type": "integer"
+                              },
+                              "score": {
+                                "type": "integer"
+                              },
+                              "acc": {
+                                "type": "number",
+                                "format": "float"
+                              },
+                              "rank": {
+                                "type": "string"
+                              },
+                              "reality": {
+                                "type": "number"
+                              },
+                              "achievement": {
+                                "type": "string"
+                              },
+                              "created_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "chart_title": {
+                                "type": "string"
+                              },
+                              "cover_url": {
+                                "type": "string"
+                              }
                             }
                           }
                         }
@@ -1911,101 +2127,162 @@
                           "type": "object",
                           "description": "action=detail/get/me 返回单个用户对象",
                           "properties": {
-                        "id": {
-                          "type": "integer"
-                        },
-                        "username": {
-                          "type": "string"
-                        },
-                        "email": {
-                          "type": "string"
-                        },
-                        "avatar_url": {
-                          "type": "string"
-                        },
-                        "bio": {
-                          "type": "string"
-                        },
-                        "role": {
-                          "type": "string"
-                        },
-                        "milkloud_id": {
-                          "type": [
-                            "string",
-                            "null"
+                            "id": {
+                              "type": "integer"
+                            },
+                            "username": {
+                              "type": "string"
+                            },
+                            "email": {
+                              "type": "string"
+                            },
+                            "avatar_url": {
+                              "type": "string"
+                            },
+                            "bio": {
+                              "type": "string"
+                            },
+                            "role": {
+                              "type": "string"
+                            },
+                            "milkloud_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "created_at": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "username",
+                            "email",
+                            "avatar_url",
+                            "bio",
+                            "role",
+                            "created_at"
                           ]
                         },
-                        "created_at": {
-                          "type": "string"
+                        {
+                          "type": "object",
+                          "description": "action=list 返回分页用户列表",
+                          "properties": {
+                            "data": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "username": {
+                                    "type": "string"
+                                  },
+                                  "email": {
+                                    "type": "string"
+                                  },
+                                  "avatar_url": {
+                                    "type": "string"
+                                  },
+                                  "bio": {
+                                    "type": "string"
+                                  },
+                                  "role": {
+                                    "type": "string"
+                                  },
+                                  "milkloud_id": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "followers_count": {
+                                    "type": "integer"
+                                  },
+                                  "following_count": {
+                                    "type": "integer"
+                                  },
+                                  "created_at": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "page": {
+                              "type": "integer"
+                            },
+                            "limit": {
+                              "type": "integer"
+                            },
+                            "total": {
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "description": "action=followers/following 返回关注关系列表（行含 followed_at）",
+                          "properties": {
+                            "data": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "username": {
+                                    "type": "string"
+                                  },
+                                  "email": {
+                                    "type": "string"
+                                  },
+                                  "avatar_url": {
+                                    "type": "string"
+                                  },
+                                  "bio": {
+                                    "type": "string"
+                                  },
+                                  "role": {
+                                    "type": "string"
+                                  },
+                                  "milkloud_id": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "followers_count": {
+                                    "type": "integer"
+                                  },
+                                  "following_count": {
+                                    "type": "integer"
+                                  },
+                                  "followed_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "created_at": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "page": {
+                              "type": "integer"
+                            },
+                            "limit": {
+                              "type": "integer"
+                            },
+                            "total": {
+                              "type": "integer"
+                            }
+                          }
                         }
-                      },
-                      "required": [
-                        "id",
-                        "username",
-                        "email",
-                        "avatar_url",
-                        "bio",
-                        "role",
-                        "created_at"
                       ]
-                    },
-                    {
-                      "type": "object",
-                      "description": "action=list 返回分页用户列表",
-                      "properties": {
-                        "data": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "properties": {
-                              "id": { "type": "integer" },
-                              "username": { "type": "string" },
-                              "email": { "type": "string" },
-                              "avatar_url": { "type": "string" },
-                              "bio": { "type": "string" },
-                              "role": { "type": "string" },
-                              "milkloud_id": { "type": ["string", "null"] },
-                              "followers_count": { "type": "integer" },
-                              "following_count": { "type": "integer" },
-                              "created_at": { "type": "string" }
-                            }
-                          }
-                        },
-                        "page": { "type": "integer" },
-                        "limit": { "type": "integer" },
-                        "total": { "type": "integer" }
-                      }
-                    },
-                    {
-                      "type": "object",
-                      "description": "action=followers/following 返回关注关系列表（行含 followed_at）",
-                      "properties": {
-                        "data": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "properties": {
-                              "id": { "type": "integer" },
-                              "username": { "type": "string" },
-                              "email": { "type": "string" },
-                              "avatar_url": { "type": "string" },
-                              "bio": { "type": "string" },
-                              "role": { "type": "string" },
-                              "milkloud_id": { "type": ["string", "null"] },
-                              "followers_count": { "type": "integer" },
-                              "following_count": { "type": "integer" },
-                              "followed_at": { "type": "string", "format": "date-time" },
-                              "created_at": { "type": "string" }
-                            }
-                          }
-                        },
-                        "page": { "type": "integer" },
-                        "limit": { "type": "integer" },
-                        "total": { "type": "integer" }
-                      }
                     }
-                  ]
-                }
                   },
                   "required": [
                     "data"
@@ -2448,148 +2725,249 @@
                           "type": "array",
                           "description": "type=announcements/team/creations/downloads 列表返回对应行数组",
                           "items": {
-                        "oneOf": [
-                          {
-                            "type": "object",
-                            "description": "Announcement (list view)",
-                            "properties": {
-                              "id": {
-                                "type": "integer"
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "description": "Announcement (list view)",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "slug": {
+                                    "type": "string"
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "tag": {
+                                    "type": "string"
+                                  },
+                                  "cover_url": {
+                                    "type": "string"
+                                  },
+                                  "tag_color": {
+                                    "type": "string"
+                                  },
+                                  "excerpt": {
+                                    "type": "string",
+                                    "description": "First 200 characters of content"
+                                  },
+                                  "content": {
+                                    "type": "string",
+                                    "description": "公告正文（detail 返回）"
+                                  },
+                                  "show_cover": {
+                                    "type": "boolean",
+                                    "description": "是否展示封面"
+                                  }
+                                }
                               },
-                              "title": {
-                                "type": "string"
+                              {
+                                "type": "object",
+                                "description": "Team（type=team 返回团队信息与成员列表）",
+                                "properties": {
+                                  "title": {
+                                    "type": "string",
+                                    "description": "团队名称"
+                                  },
+                                  "members": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "id": {
+                                          "type": "integer"
+                                        },
+                                        "name": {
+                                          "type": "string"
+                                        },
+                                        "role": {
+                                          "type": "string"
+                                        },
+                                        "avatar_url": {
+                                          "type": "string"
+                                        },
+                                        "group_name": {
+                                          "type": "string"
+                                        },
+                                        "user_id": {
+                                          "type": "integer"
+                                        },
+                                        "created_at": {
+                                          "type": "string",
+                                          "format": "date-time"
+                                        },
+                                        "bio": {
+                                          "type": "string"
+                                        },
+                                        "user_role": {
+                                          "type": "string"
+                                        },
+                                        "user_avatar_url": {
+                                          "type": "string"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
                               },
-                              "slug": {
-                                "type": "string"
+                              {
+                                "type": "object",
+                                "description": "Creation item（type=creations 返回创作行）",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "author": {
+                                    "type": "string"
+                                  },
+                                  "cover_url": {
+                                    "type": "string"
+                                  },
+                                  "image_url": {
+                                    "type": "string",
+                                    "description": "主图片/立绘 URL（可选）"
+                                  },
+                                  "description": {
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "type": "string",
+                                    "description": "创作类型（如 video 等）"
+                                  },
+                                  "video_url": {
+                                    "type": "string"
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  }
+                                }
                               },
-                              "created_at": {
-                                "type": "string",
-                                "format": "date-time"
-                              },
-                              "tag": {
-                                "type": "string"
-                              },
-                              "cover_url": {
-                                "type": "string"
-                              },
-                              "tag_color": {
-                                "type": "string"
-                              },
-                              "excerpt": {
-                                "type": "string",
-                                "description": "First 200 characters of content"
-                              },
-                              "content": {
-                                "type": "string",
-                                "description": "公告正文（detail 返回）"
-                              },
-                              "show_cover": {
-                                "type": "boolean",
-                                "description": "是否展示封面"
-                              }
-                            }
-                          },
-                          {
-                            "type": "object",
-                            "description": "Team（type=team 返回团队信息与成员列表）",
-                            "properties": {
-                              "title": { "type": "string", "description": "团队名称" },
-                              "members": {
-                                "type": "array",
-                                "items": {
-                                  "type": "object",
-                                  "properties": {
-                                    "id": { "type": "integer" },
-                                    "name": { "type": "string" },
-                                    "role": { "type": "string" },
-                                    "avatar_url": { "type": "string" },
-                                    "group_name": { "type": "string" },
-                                    "user_id": { "type": "integer" },
-                                    "created_at": { "type": "string", "format": "date-time" },
-                                    "bio": { "type": "string" },
-                                    "user_role": { "type": "string" },
-                                    "user_avatar_url": { "type": "string" }
+                              {
+                                "type": "object",
+                                "description": "Download item（type=downloads 返回下载行）",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "author": {
+                                    "type": "string"
+                                  },
+                                  "cover_url": {
+                                    "type": "string"
+                                  },
+                                  "image_url": {
+                                    "type": "string",
+                                    "description": "主图片/立绘 URL（可选）"
                                   }
                                 }
                               }
-                            }
-                          },
-                          {
-                            "type": "object",
-                            "description": "Creation item（type=creations 返回创作行）",
-                            "properties": {
-                              "id": { "type": "integer" },
-                              "title": { "type": "string" },
-                              "author": { "type": "string" },
-                              "cover_url": { "type": "string" },
-                              "image_url": { "type": "string", "description": "主图片/立绘 URL（可选）" },
-                              "description": { "type": "string" },
-                              "type": { "type": "string", "description": "创作类型（如 video 等）" },
-                              "video_url": { "type": "string" },
-                              "created_at": { "type": "string", "format": "date-time" }
-                            }
-                          },
-                          {
-                            "type": "object",
-                            "description": "Download item（type=downloads 返回下载行）",
-                            "properties": {
-                              "id": { "type": "integer" },
-                              "title": { "type": "string" },
-                              "author": { "type": "string" },
-                              "cover_url": { "type": "string" },
-                              "image_url": { "type": "string", "description": "主图片/立绘 URL（可选）" }
-                            }
+                            ]
                           }
-                        ]
-                      }
-                    },
-                    {
-                      "type": "object",
-                      "description": "type=announcements 且带 id/slug 时为公告详情对象（非数组）",
-                      "properties": {
-                        "id": { "type": "integer" },
-                        "title": { "type": "string" },
-                        "content": { "type": "string" },
-                        "tag": { "type": "string" },
-                        "created_at": { "type": "string", "format": "date-time" },
-                        "slug": { "type": "string" },
-                        "show_cover": { "type": "boolean" },
-                        "cover_url": { "type": "string" },
-                        "tag_color": { "type": "string" },
-                        "excerpt": { "type": "string" }
-                      }
-                    },
-                    {
-                      "type": "object",
-                      "description": "type=comments 返回分页评论（data + page/limit/total）",
-                      "properties": {
-                        "data": {
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "properties": {
-                              "id": { "type": "integer" },
-                              "content": { "type": "string" },
-                              "created_at": { "type": "string", "format": "date-time" },
-                              "edited_at": { "type": ["string", "null"] },
-                              "user_id": { "type": "integer" },
-                              "username": { "type": "string" },
-                              "avatar_url": { "type": "string" }
+                        },
+                        {
+                          "type": "object",
+                          "description": "type=announcements 且带 id/slug 时为公告详情对象（非数组）",
+                          "properties": {
+                            "id": {
+                              "type": "integer"
+                            },
+                            "title": {
+                              "type": "string"
+                            },
+                            "content": {
+                              "type": "string"
+                            },
+                            "tag": {
+                              "type": "string"
+                            },
+                            "created_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "slug": {
+                              "type": "string"
+                            },
+                            "show_cover": {
+                              "type": "boolean"
+                            },
+                            "cover_url": {
+                              "type": "string"
+                            },
+                            "tag_color": {
+                              "type": "string"
+                            },
+                            "excerpt": {
+                              "type": "string"
                             }
                           }
                         },
-                        "page": { "type": "integer" },
-                        "limit": { "type": "integer" },
-                        "total": { "type": "integer" }
-                      }
+                        {
+                          "type": "object",
+                          "description": "type=comments 返回分页评论（data + page/limit/total）",
+                          "properties": {
+                            "data": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "integer"
+                                  },
+                                  "content": {
+                                    "type": "string"
+                                  },
+                                  "created_at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "edited_at": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
+                                  "user_id": {
+                                    "type": "integer"
+                                  },
+                                  "username": {
+                                    "type": "string"
+                                  },
+                                  "avatar_url": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "page": {
+                              "type": "integer"
+                            },
+                            "limit": {
+                              "type": "integer"
+                            },
+                            "total": {
+                              "type": "integer"
+                            }
+                          }
+                        }
+                      ]
                     }
-                  ]
+                  }
                 }
               }
-            }
-          }
-        },
-        "headers": {}
+            },
+            "headers": {}
           }
         },
         "security": []
@@ -3549,9 +3927,15 @@
                                 "description": "工单行（含 id/type/target_type/target_id/subject/status/created_at 等）"
                               }
                             },
-                            "page": { "type": "integer" },
-                            "limit": { "type": "integer" },
-                            "total": { "type": "integer" }
+                            "page": {
+                              "type": "integer"
+                            },
+                            "limit": {
+                              "type": "integer"
+                            },
+                            "total": {
+                              "type": "integer"
+                            }
                           }
                         },
                         {
@@ -3569,18 +3953,30 @@
                                 "description": "消息对象（含 sender_id/sender_name/content/created_at）"
                               }
                             },
-                            "can_manage": { "type": "boolean" }
+                            "can_manage": {
+                              "type": "boolean"
+                            }
                           }
                         },
                         {
                           "type": "object",
                           "description": "action=stats 返回各状态计数",
                           "properties": {
-                            "open": { "type": "integer" },
-                            "in_progress": { "type": "integer" },
-                            "resolved": { "type": "integer" },
-                            "rejected": { "type": "integer" },
-                            "auto_closed": { "type": "integer" }
+                            "open": {
+                              "type": "integer"
+                            },
+                            "in_progress": {
+                              "type": "integer"
+                            },
+                            "resolved": {
+                              "type": "integer"
+                            },
+                            "rejected": {
+                              "type": "integer"
+                            },
+                            "auto_closed": {
+                              "type": "integer"
+                            }
                           }
                         }
                       ]
