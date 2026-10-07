@@ -1103,7 +1103,33 @@ export default async function handler(req, res) {
   }
 
   if (action === 'github-callback') {
-    if (req.method !== 'POST') return res.status(405).end();
+    if (req.method !== 'POST') {
+      // GET 容错：GitHub App 后台若误把回调 URL 配成本 API 端点（常见误配），
+      // 授权完成后 GitHub 会以 GET 302 到这里。此时校验 state 后转发到前端
+      // 回调页（仅校验、不消费 state），由前端以 POST 继续正常交换流程。
+      const qCode = req.query?.code || req.body?.code;
+      const qState = req.query?.state || req.body?.state;
+      if (qCode && qState) {
+        let forwarded = false;
+        try {
+          const saved = await redis.get(redis.key(`github:state:${qState}`));
+          if (saved) forwarded = true;
+        } catch (e) {
+          console.warn('GitHub state lookup failed (GET forward):', e && e.message ? e.message : e);
+        }
+        if (!forwarded) {
+          const cookies = parseCookies(req);
+          if (cookies.github_state && cookies.github_state === qState) forwarded = true;
+        }
+        if (forwarded) {
+          const target = new URL(GITHUB_CONFIG.redirectUri);
+          target.searchParams.set('code', qCode);
+          target.searchParams.set('state', qState);
+          return res.redirect(target.toString());
+        }
+      }
+      return res.status(405).end();
+    }
     const code = req.body?.code;
     const state = req.body?.state;
     if (!code || !state) return sendClientError(res, 400, 'code and state are required', 'invalid_request');
