@@ -15,6 +15,22 @@ import { sendEmailChangeEmail, isEmailConfigured } from '../_utils/email.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function normalizeUserDetailPayload(payload) {
+  if (!payload || !payload.data || !Array.isArray(payload.data.charts)) return payload;
+  for (const chart of payload.data.charts) {
+    if (typeof chart.assets_manifest === 'string') {
+      try {
+        chart.assets_manifest = chart.assets_manifest ? JSON.parse(chart.assets_manifest) : [];
+      } catch {
+        chart.assets_manifest = [];
+      }
+    } else if (!Array.isArray(chart.assets_manifest)) {
+      chart.assets_manifest = [];
+    }
+  }
+  return payload;
+}
+
 // 用户名每 365 天只能修改一次
 const USERNAME_COOLDOWN_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -703,7 +719,7 @@ export default async function handler(req, res) {
         const localMs = Date.now() - localStart;
         if (localHit) {
           console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
-          return res.status(200).json(localHit);
+          return res.status(200).json(normalizeUserDetailPayload(localHit));
         }
         console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
       } catch (e) { console.warn('user: local cache check failed', e && e.message ? e.message : e); }
@@ -750,7 +766,7 @@ export default async function handler(req, res) {
           })();
 
           console.log('user: serving stale local detail due to slow redis', cacheKey);
-          return res.status(200).json(stale);
+          return res.status(200).json(normalizeUserDetailPayload(stale));
         }
       }
 
@@ -787,6 +803,7 @@ export default async function handler(req, res) {
       });
 
       if (!payload) return res.status(404).json({ error: 'User not found' });
+      normalizeUserDetailPayload(payload);
       try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
       return res.status(200).json(payload);
     } catch (error) {
@@ -895,6 +912,7 @@ export default async function handler(req, res) {
         return { data: user };
       });
       if (!payload) return res.status(404).json({ error: 'User not found' });
+      normalizeUserDetailPayload(payload);
       try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
       return res.status(200).json(payload);
     } catch (error) {

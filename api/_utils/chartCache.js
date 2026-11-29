@@ -2,9 +2,9 @@ import cache from './cache.js';
 import redis from './redis.js';
 import localCache from './localCache.js';
 
-// v4: charts now carry meta_url / extra_url / assets_manifest and list returns
-// meta_url; bump so v3 cached payloads (without these fields) are discarded.
-export const CHARTS_CACHE_VERSION = 'v4';
+// v5: chart list responses now include assets_manifest instead of an empty
+// normalized placeholder; bump so v4 cached lists are discarded.
+export const CHARTS_CACHE_VERSION = 'v5';
 
 export function chartDetailCacheKey(chartId) {
   return redis.key(`charts:detail:${CHARTS_CACHE_VERSION}:${chartId}`);

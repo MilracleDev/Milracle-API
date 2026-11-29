@@ -298,7 +298,7 @@ const CATALOG = [
     tag: '上传 (Upload)',
     methods: {
       get: [
-        { action: 'avatar', summary: '获取头像直传签名', auth: 'user', params: [['action', 'avatar'], ['contentType', ''], ['filename', '']], ok: '{ data }' },
+        { action: 'avatar', summary: '获取用户头像', auth: 'public', params: [['action', 'avatar'], ['userId', '用户 ID']], ok: '图片二进制或 307 重定向', notes: '默认头像直接返回 PNG；R2 头像可能重定向到 CDN。' },
       ],
       post: [
         { action: 'init', summary: '初始化谱面资源清单上传', auth: 'user',
@@ -453,6 +453,7 @@ function buildOpenApi() {
             username: { type: 'string' },
             email: { type: 'string', description: '仅本人或管理员可见' },
             avatar_url: { type: 'string', nullable: true },
+            milkloud_id: { type: 'string', nullable: true },
             bio: { type: 'string', nullable: true },
             role: { type: 'string', enum: ['user', 'admin', 'reviewer', 'moderator'] },
             status: { type: 'string', enum: ['active', 'pending', 'banned', 'suspended'] },

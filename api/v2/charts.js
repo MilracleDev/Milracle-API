@@ -218,7 +218,7 @@ export default async function handler(req, res) {
         const orderBy = isOldest ? 'ASC' : 'DESC';
 
         const queryString = `
-            SELECT c.id, c.title, c.artist, c.charter, c.difficulty, c.level, c.bpm, c.cover_url, c.chart_url, c.audio_url, c.meta_url, c.created_at, c.status, c.uploader_id, c.allow_ai_learning, u.username as uploader_name
+            SELECT c.id, c.title, c.artist, c.charter, c.difficulty, c.level, c.bpm, c.cover_url, c.chart_url, c.audio_url, c.meta_url, c.assets_manifest, c.created_at, c.status, c.uploader_id, c.allow_ai_learning, u.username as uploader_name
             FROM charts c
             JOIN users u ON c.uploader_id = u.id
             ${whereClause}

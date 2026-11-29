@@ -2572,24 +2572,20 @@
         "x-actions": [
           {
             "action": "avatar",
-            "summary": "获取头像直传签名",
-            "auth": "user",
+            "summary": "获取用户头像",
+            "auth": "public",
             "params": [
               {
                 "name": "action",
                 "description": "avatar"
               },
               {
-                "name": "contentType",
-                "description": ""
-              },
-              {
-                "name": "filename",
-                "description": ""
+                "name": "userId",
+                "description": "用户 ID"
               }
             ],
-            "success": "{ data }",
-            "notes": null
+            "success": "图片二进制或 307 重定向",
+            "notes": "默认头像直接返回 PNG；R2 头像可能重定向到 CDN。"
           }
         ]
       },
@@ -3132,6 +3128,10 @@
             "description": "仅本人或管理员可见"
           },
           "avatar_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "milkloud_id": {
             "type": "string",
             "nullable": true
           },

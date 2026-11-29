@@ -926,15 +926,16 @@ Milkloud OAuth 回调　·　**鉴权：公开**
 
 ### `GET /api/v2/upload?action=avatar`
 
-获取头像直传签名　·　**鉴权：需登录**
+获取用户头像　·　**鉴权：公开**
 
 | 参数 | 说明 |
 | --- | --- |
 | `action` | avatar |
-| `contentType` | — |
-| `filename` | — |
+| `userId` | 用户 ID |
 
-**成功响应**：`{ data }`
+**成功响应**：`图片二进制或 307 重定向`
+
+> 默认头像直接返回 PNG；R2 头像可能重定向到 CDN。
 
 ### `POST /api/v2/upload?action=init`
 

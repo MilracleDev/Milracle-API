@@ -41,6 +41,21 @@ const DEFAULT_META_CACHE_TTL = process.env.CONVERT_ZIP_META_CACHE_TTL_SECONDS ? 
 const STALE_REVALIDATE_SECONDS = process.env.CONVERT_ZIP_STALE_REVALIDATE_SECONDS ? parseInt(process.env.CONVERT_ZIP_STALE_REVALIDATE_SECONDS, 10) : 60; // when cached age > this, trigger background refresh
 const REFRESH_LOCK_TTL_SECONDS = process.env.CONVERT_ZIP_REFRESH_LOCK_TTL_SECONDS ? parseInt(process.env.CONVERT_ZIP_REFRESH_LOCK_TTL_SECONDS, 10) : 10; // prevent multiple parallel refreshes
 
+function publicMeta(meta) {
+  const { _cachedAt, ...result } = meta;
+  return result;
+}
+
+async function ensureChartJson(meta) {
+  if (meta.chartJson || !meta.chartUrl || !meta.chartUrl.toLowerCase().endsWith('.json')) return;
+  try {
+    const chartRes = await fetchWithTimeout(meta.chartUrl, {}, 5000, 1);
+    if (chartRes && chartRes.ok) meta.chartJson = await chartRes.text();
+  } catch (err) {
+    console.warn('convert-zip: failed to hydrate chart JSON for cached meta', err && err.message ? err.message : err);
+  }
+}
+
 // Handle chart metadata (download disabled): /api/v2/convert-zip?chartId=xxx&source=phizone|local
 export default async function handler(request, response) {
   if (applyCors(request, response)) return;
@@ -69,11 +84,13 @@ export default async function handler(request, response) {
     return response.status(403).json({ error: 'Server-side download is disabled. Use metadata endpoint (default) and assemble on client.' });
   }
 
+  const includeInlineCoverRequest = !!(request.query && (request.query.inlineCover === '1' || request.query.coverInline === '1' || request.query.inline === '1'));
+  const includeChartJson = !!(request.query && (request.query.includeChartJson === '1' || request.query.chartJson === '1'));
+
   try {
     // Prepare cache key early so we can short-circuit if cached
-    const cacheKey = redis.key(`convert-zip:meta:${chartId}:${source}`);
+    const cacheKey = redis.key(`convert-zip:meta:v2:${chartId}:${source}:json:${includeChartJson ? 1 : 0}:cover:${includeInlineCoverRequest ? 1 : 0}`);
     const ttlSeconds = process.env.CONVERT_ZIP_META_CACHE_TTL_SECONDS ? parseInt(process.env.CONVERT_ZIP_META_CACHE_TTL_SECONDS, 10) : DEFAULT_META_CACHE_TTL;
-    const includeInlineCoverRequest = request.query && (request.query.inlineCover === '1' || request.query.coverInline === '1' || request.query.inline === '1');
 
     // Prefer fast in-process local cache first
     const localCache = (await import('../_utils/localCache.js')).default;
@@ -110,8 +127,11 @@ export default async function handler(request, response) {
           }
         }
 
+        if (includeChartJson) await ensureChartJson(localHit);
+        else localHit.chartJson = null;
+        if (!includeInlineCoverRequest) localHit.coverData = null;
         logger.log('convert-zip: returning cached meta (local)', cacheKey);
-        return response.status(200).json({ data: localHit });
+        return response.status(200).json({ data: publicMeta(localHit) });
       }
       logger.info(`[timing:phase] convert-zip local_cache_get ${cacheKey} ${localMs}ms miss`);
     } catch (e) {
@@ -194,8 +214,11 @@ export default async function handler(request, response) {
           stale.coverUrl = rewritePublicUrl(stale.coverUrl);
           stale.metaUrl = rewritePublicUrl(stale.metaUrl || null);
           stale.extraUrl = rewritePublicUrl(stale.extraUrl || null);
+          if (includeChartJson) await ensureChartJson(stale);
+          else stale.chartJson = null;
+          if (!includeInlineCoverRequest) stale.coverData = null;
           logger.log('convert-zip: serving stale local meta due to slow redis', cacheKey);
-          return response.status(200).json({ data: stale });
+          return response.status(200).json({ data: publicMeta(stale) });
         }
       }
     } catch (e) {
@@ -326,9 +349,12 @@ export default async function handler(request, response) {
         console.warn('convert-zip: background refresh scheduling failed', err && err.message ? err.message : err);
       }
 
+      if (includeChartJson) await ensureChartJson(cached);
+      else cached.chartJson = null;
+      if (!includeInlineCoverRequest) cached.coverData = null;
       try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
       logger.log('convert-zip: returning cached metaResponse', cacheKey);
-      return response.status(200).json({ data: cached });
+      return response.status(200).json({ data: publicMeta(cached) });
     }
 
     // start timer for this request so we can warn on slow responses
@@ -337,7 +363,6 @@ export default async function handler(request, response) {
     // Fast metadata composition: do NOT fetch or parse chart JSON by default
     // (this is the main source of latency). Clients may pass `includeChartJson=1`
     // to request the slower path which will fetch chart JSON (no conversion).
-    const includeChartJson = request.query && (request.query.includeChartJson === '1' || request.query.chartJson === '1');
 
     let chartData = null, audioUrl = null, coverUrl = null, title = null;
     let chartUrl = null;
@@ -498,7 +523,7 @@ export default async function handler(request, response) {
     // Cache the computed metaResponse for a short time to reduce origin load.
     try {
       // Store a minimal cached payload (no inline coverData) so we don't inflate cache size.
-      const cacheValue = Object.assign({}, metaResponse, { coverData: null, _cachedAt: Date.now() });
+      const cacheValue = Object.assign({}, metaResponse, { chartJson: null, coverData: null, _cachedAt: Date.now() });
       await cache.set(cacheKey, cacheValue, ttlSeconds);
       try { localCache.set(cacheKey, cacheValue, 30); } catch { /* best-effort: ignore */ }
       // logger.log('convert-zip: cached meta', cacheKey);
