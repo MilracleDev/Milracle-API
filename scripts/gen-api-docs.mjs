@@ -137,7 +137,7 @@ const CATALOG = [
           notes: '普通用户默认只看已上架 + 自己的；hidden 谱面一律不可见。' },
         { action: 'detail', summary: '谱面详情', auth: 'public',
           params: [['id', '谱面 ID']], ok: '{ data: Chart }',
-          notes: '未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。' },
+          notes: '未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。`assets_manifest` 保留包内全部资源路径，CommunityREM 的轨道贴图、shaders.json 等也按原相对路径返回。' },
         { action: 'history', summary: '谱面流转历史（投票/上架申请/审计）', auth: 'public',
           params: [['id', '谱面 ID']], ok: '{ data: Event[] }' },
       ],
@@ -301,24 +301,31 @@ const CATALOG = [
         { action: 'avatar', summary: '获取头像直传签名', auth: 'user', params: [['action', 'avatar'], ['contentType', ''], ['filename', '']], ok: '{ data }' },
       ],
       post: [
-        { action: 'init', summary: '初始化谱面包分片上传', auth: 'user',
-          params: [['type', 'chart-zip'], ['action', 'init'], ['filename', ''], ['size', ''], ['parts', '分片数']],
-          ok: '{ data: { uploadId, urls[] } }',
-          notes: '走 R2 预签名直传，绕过 Vercel 4.5MB 请求体限制。' },
-        { action: 'finalize', summary: '合并分片并完成谱面登记', auth: 'user',
-          params: [['type', 'chart-zip'], ['action', 'finalize'], ['uploadId', ''], ['key', ''], ['metadata', '谱面信息']],
-          ok: '{ data }' },
+        { action: 'init', summary: '初始化谱面资源清单上传', auth: 'user',
+          params: [['type', '固定为 chart-zip'], ['action', '固定为 init'], ['resources', 'JSON 数组：[{ path, size, contentType }]']],
+          ok: '{ packageId, prefix, resources[{ path, key, size, contentType, inline, presignedUrl? }], expiresAt }',
+          notes: '最多 200 个资源。单文件小于 3.5 MiB 且 inline 总预算足够时随 finalize 提交；否则返回 R2 presignedUrl 直传。' },
+        { action: 'finalize', summary: '提交资源清单并完成谱面登记', auth: 'user',
+          params: [['type', '固定为 chart-zip'], ['action', '固定为 finalize'], ['packageId', 'init 返回包 ID'], ['resources', 'init 返回并补充 inline/key 的资源数组'], ['title/artist/charter/difficulty/level/bpm/offset/description', '谱面元数据'], ['allow_ai_learning', 'boolean'], ['inline 文件', 'multipart 字段，字段名由 inlineFieldName(path) 生成']],
+          ok: '{ message, id, packageId, warning? }',
+          notes: '表单字段优先；缺失时使用包内元数据兜底。CommunityREM 的 meta.offset 为毫秒，入库自动转秒。' },
+        { action: '(zip)', summary: '上传完整谱面 ZIP', auth: 'user',
+          params: [['type', '固定为 chart-zip'], ['file', 'multipart ZIP 文件'], ['title/artist/charter/difficulty/level/bpm/offset/description', '谱面元数据'], ['allow_ai_learning', 'boolean']],
+          ok: '{ message, id, packageId, warning? }',
+          notes: '兼容整包上传；服务端解压后同样走 resources 清单与 R2 对象存储。' },
       ],
     },
-    notes: '按 type 分发：avatar / evidence / file / chart-zip / chart。',
+    notes: '按 type 分发：avatar / evidence / file / chart-zip / chart。chart-zip 支持 CommunityREM 目录打成的 ZIP：主体为 chart.json，shaders.json 可选，音频/曲绘/轨道贴图按 meta 相对路径解析。拒绝绝对路径、盘符与 .. 穿越；同名资源歧义会报错。ZIP 单文件上限 64 MiB、总解压上限 200 MiB。',
   },
   {
     path: '/api/v2/convert-zip',
     tag: '工具 (Utils)',
     methods: {
       get: [
-        { action: '(无)', summary: '把 PhiChart / RPE 谱面转换为 Milracle 格式', auth: 'public',
-          params: [['url', '源 zip 地址'], ['format', '目标格式']], ok: '{ data } / 二进制包' },
+        { action: '(无)', summary: '获取谱面资源元数据（不在服务端转换或打包）', auth: 'public',
+          params: [['chartId', '谱面 ID；PhiZone 可使用 pz- 前缀'], ['source', 'local|phizone，默认按 ID 判断'], ['includeChartJson', '1 时附带原始 chart JSON'], ['inlineCover', '1 时返回曲绘 data URL']],
+          ok: '{ data: { chartUrl, audioUrl, coverUrl, metaUrl, extraUrl, title, isZip, chartJson?, coverData? } }',
+          notes: 'CommunityREM 的音频与曲绘优先按内联 meta 解析；全部包内资源通过 /api/v2/charts?action=detail 的 assets_manifest 获取。download=1 或 format=zip 返回 403。' },
       ],
     },
   },
@@ -367,6 +374,7 @@ function buildOpenApi() {
     const item = {};
 
     for (const [method, actions] of Object.entries(ep.methods)) {
+      const namedActions = actions.filter((a) => !a.action.startsWith('(')).map((a) => a.action);
       const op = {
         tags: [ep.tag],
         operationId: `${path.basename(ep.path)}${method[0].toUpperCase()}${method.slice(1)}`,
@@ -381,7 +389,7 @@ function buildOpenApi() {
             in: 'query',
             description: '要执行的操作',
             required: !actions.some((a) => a.action.startsWith('(')),
-            schema: { type: 'string', enum: actions.map((a) => a.action) },
+            schema: namedActions.length ? { type: 'string', enum: namedActions } : { type: 'string' },
           },
         ],
         responses: {
@@ -454,6 +462,18 @@ function buildOpenApi() {
             created_at: { type: 'string', format: 'date-time' },
           },
         },
+        ChartAsset: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'ZIP 内相对路径，CommunityREM 资源按此路径保留' },
+            key: { type: 'string', description: 'R2 对象键' },
+            url: { type: 'string', description: '公开资源 URL' },
+            size: { type: 'integer', minimum: 0 },
+            contentType: { type: 'string' },
+            referenced: { type: 'boolean', description: '是否被谱面或 extra.json 引用' },
+          },
+          required: ['path', 'key', 'url', 'size', 'contentType'],
+        },
         Chart: {
           type: 'object',
           properties: {
@@ -469,7 +489,7 @@ function buildOpenApi() {
             audio_url: { type: 'string', nullable: true },
             meta_url: { type: 'string', nullable: true },
             extra_url: { type: 'string', nullable: true },
-            assets_manifest: { type: 'array', items: { type: 'object' } },
+            assets_manifest: { type: 'array', items: { $ref: '#/components/schemas/ChartAsset' } },
             status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'hidden'] },
             published: { type: 'boolean', nullable: true },
             allow_ai_learning: { type: 'boolean' },

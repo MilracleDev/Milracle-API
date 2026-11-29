@@ -29,11 +29,11 @@
 - [审核台 (Studio)](#审核台-studio-) —— 6 个接口 `/api/v2/studio`
 - [工单 (Tickets)](#工单-tickets-) —— 8 个接口 `/api/v2/tickets`
 - [内容 (Content)](#内容-content-) —— 11 个接口 `/api/v2/content`
-- [上传 (Upload)](#上传-upload-) —— 3 个接口 `/api/v2/upload`
+- [上传 (Upload)](#上传-upload-) —— 4 个接口 `/api/v2/upload`
 - [工具 (Utils)](#工具-utils-) —— 1 个接口 `/api/v2/convert-zip`
 - [管理员 (Admin)](#管理员-admin-) —— 5 个接口 `/api/v2/admin`
 
-共 **80** 个接口，分布在 12 个端点。
+共 **81** 个接口，分布在 12 个端点。
 
 ---
 
@@ -368,7 +368,7 @@ Milkloud OAuth 回调　·　**鉴权：公开**
 
 **成功响应**：`{ data: Chart }`
 
-> 未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。
+> 未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。`assets_manifest` 保留包内全部资源路径，CommunityREM 的轨道贴图、shaders.json 等也按原相对路径返回。
 
 ### `GET /api/v2/charts?action=history`
 
@@ -922,7 +922,7 @@ Milkloud OAuth 回调　·　**鉴权：公开**
 
 **`/api/v2/upload`**
 
-> 按 type 分发：avatar / evidence / file / chart-zip / chart。
+> 按 type 分发：avatar / evidence / file / chart-zip / chart。chart-zip 支持 CommunityREM 目录打成的 ZIP：主体为 chart.json，shaders.json 可选，音频/曲绘/轨道贴图按 meta 相对路径解析。拒绝绝对路径、盘符与 .. 穿越；同名资源歧义会报错。ZIP 单文件上限 64 MiB、总解压上限 200 MiB。
 
 ### `GET /api/v2/upload?action=avatar`
 
@@ -938,33 +938,50 @@ Milkloud OAuth 回调　·　**鉴权：公开**
 
 ### `POST /api/v2/upload?action=init`
 
-初始化谱面包分片上传　·　**鉴权：需登录**
+初始化谱面资源清单上传　·　**鉴权：需登录**
 
 | 参数 | 说明 |
 | --- | --- |
-| `type` | chart-zip |
-| `action` | init |
-| `filename` | — |
-| `size` | — |
-| `parts` | 分片数 |
+| `type` | 固定为 chart-zip |
+| `action` | 固定为 init |
+| `resources` | JSON 数组：[{ path, size, contentType }] |
 
-**成功响应**：`{ data: { uploadId, urls[] } }`
+**成功响应**：`{ packageId, prefix, resources[{ path, key, size, contentType, inline, presignedUrl? }], expiresAt }`
 
-> 走 R2 预签名直传，绕过 Vercel 4.5MB 请求体限制。
+> 最多 200 个资源。单文件小于 3.5 MiB 且 inline 总预算足够时随 finalize 提交；否则返回 R2 presignedUrl 直传。
 
 ### `POST /api/v2/upload?action=finalize`
 
-合并分片并完成谱面登记　·　**鉴权：需登录**
+提交资源清单并完成谱面登记　·　**鉴权：需登录**
 
 | 参数 | 说明 |
 | --- | --- |
-| `type` | chart-zip |
-| `action` | finalize |
-| `uploadId` | — |
-| `key` | — |
-| `metadata` | 谱面信息 |
+| `type` | 固定为 chart-zip |
+| `action` | 固定为 finalize |
+| `packageId` | init 返回包 ID |
+| `resources` | init 返回并补充 inline/key 的资源数组 |
+| `title/artist/charter/difficulty/level/bpm/offset/description` | 谱面元数据 |
+| `allow_ai_learning` | boolean |
+| `inline 文件` | multipart 字段，字段名由 inlineFieldName(path) 生成 |
 
-**成功响应**：`{ data }`
+**成功响应**：`{ message, id, packageId, warning? }`
+
+> 表单字段优先；缺失时使用包内元数据兜底。CommunityREM 的 meta.offset 为毫秒，入库自动转秒。
+
+### `POST /api/v2/upload`
+
+上传完整谱面 ZIP　·　**鉴权：需登录**
+
+| 参数 | 说明 |
+| --- | --- |
+| `type` | 固定为 chart-zip |
+| `file` | multipart ZIP 文件 |
+| `title/artist/charter/difficulty/level/bpm/offset/description` | 谱面元数据 |
+| `allow_ai_learning` | boolean |
+
+**成功响应**：`{ message, id, packageId, warning? }`
+
+> 兼容整包上传；服务端解压后同样走 resources 清单与 R2 对象存储。
 
 ---
 
@@ -974,14 +991,18 @@ Milkloud OAuth 回调　·　**鉴权：公开**
 
 ### `GET /api/v2/convert-zip`
 
-把 PhiChart / RPE 谱面转换为 Milracle 格式　·　**鉴权：公开**
+获取谱面资源元数据（不在服务端转换或打包）　·　**鉴权：公开**
 
 | 参数 | 说明 |
 | --- | --- |
-| `url` | 源 zip 地址 |
-| `format` | 目标格式 |
+| `chartId` | 谱面 ID；PhiZone 可使用 pz- 前缀 |
+| `source` | local|phizone，默认按 ID 判断 |
+| `includeChartJson` | 1 时附带原始 chart JSON |
+| `inlineCover` | 1 时返回曲绘 data URL |
 
-**成功响应**：`{ data } / 二进制包`
+**成功响应**：`{ data: { chartUrl, audioUrl, coverUrl, metaUrl, extraUrl, title, isZip, chartJson?, coverData? } }`
+
+> CommunityREM 的音频与曲绘优先按内联 meta 解析；全部包内资源通过 /api/v2/charts?action=detail 的 assets_manifest 获取。download=1 或 format=zip 返回 403。
 
 ---
 

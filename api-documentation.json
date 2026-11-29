@@ -838,7 +838,7 @@
               }
             ],
             "success": "{ data: Chart }",
-            "notes": "未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。"
+            "notes": "未上架谱面仅上传者本人与特权角色可见；hidden 仅特权角色可见（对外 404）。`assets_manifest` 保留包内全部资源路径，CommunityREM 的轨道贴图、shaders.json 等也按原相对路径返回。"
           },
           {
             "action": "history",
@@ -2132,14 +2132,7 @@
             "description": "要执行的操作",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "(type=announcements)",
-                "(type=team)",
-                "(type=creations)",
-                "(type=downloads)",
-                "(type=comments)"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -2299,11 +2292,7 @@
             "description": "要执行的操作",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "(comments)",
-                "(announcements/team/creations/downloads)"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -2383,11 +2372,7 @@
             "description": "要执行的操作",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "(comments)",
-                "(announcements/team/creations)"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -2468,11 +2453,7 @@
             "description": "要执行的操作",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "(comments)",
-                "(announcements/team/creations/downloads)"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -2543,7 +2524,7 @@
         ],
         "operationId": "uploadGet",
         "summary": "上传 (Upload) 端点（GET）",
-        "description": "按 type 分发：avatar / evidence / file / chart-zip / chart。\n\n鉴权：`Authorization: Bearer <jwt>`。跨域场景必须走 Bearer，Cookie 仅同源有效。",
+        "description": "按 type 分发：avatar / evidence / file / chart-zip / chart。chart-zip 支持 CommunityREM 目录打成的 ZIP：主体为 chart.json，shaders.json 可选，音频/曲绘/轨道贴图按 meta 相对路径解析。拒绝绝对路径、盘符与 .. 穿越；同名资源歧义会报错。ZIP 单文件上限 64 MiB、总解压上限 200 MiB。\n\n鉴权：`Authorization: Bearer <jwt>`。跨域场景必须走 Bearer，Cookie 仅同源有效。",
         "parameters": [
           {
             "name": "action",
@@ -2618,13 +2599,13 @@
         ],
         "operationId": "uploadPost",
         "summary": "上传 (Upload) 端点（POST）",
-        "description": "按 type 分发：avatar / evidence / file / chart-zip / chart。\n\n鉴权：`Authorization: Bearer <jwt>`。跨域场景必须走 Bearer，Cookie 仅同源有效。",
+        "description": "按 type 分发：avatar / evidence / file / chart-zip / chart。chart-zip 支持 CommunityREM 目录打成的 ZIP：主体为 chart.json，shaders.json 可选，音频/曲绘/轨道贴图按 meta 相对路径解析。拒绝绝对路径、盘符与 .. 穿越；同名资源歧义会报错。ZIP 单文件上限 64 MiB、总解压上限 200 MiB。\n\n鉴权：`Authorization: Bearer <jwt>`。跨域场景必须走 Bearer，Cookie 仅同源有效。",
         "parameters": [
           {
             "name": "action",
             "in": "query",
             "description": "要执行的操作",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "enum": [
@@ -2667,61 +2648,86 @@
         "x-actions": [
           {
             "action": "init",
-            "summary": "初始化谱面包分片上传",
+            "summary": "初始化谱面资源清单上传",
             "auth": "user",
             "params": [
               {
                 "name": "type",
-                "description": "chart-zip"
+                "description": "固定为 chart-zip"
               },
               {
                 "name": "action",
-                "description": "init"
+                "description": "固定为 init"
               },
               {
-                "name": "filename",
-                "description": ""
-              },
-              {
-                "name": "size",
-                "description": ""
-              },
-              {
-                "name": "parts",
-                "description": "分片数"
+                "name": "resources",
+                "description": "JSON 数组：[{ path, size, contentType }]"
               }
             ],
-            "success": "{ data: { uploadId, urls[] } }",
-            "notes": "走 R2 预签名直传，绕过 Vercel 4.5MB 请求体限制。"
+            "success": "{ packageId, prefix, resources[{ path, key, size, contentType, inline, presignedUrl? }], expiresAt }",
+            "notes": "最多 200 个资源。单文件小于 3.5 MiB 且 inline 总预算足够时随 finalize 提交；否则返回 R2 presignedUrl 直传。"
           },
           {
             "action": "finalize",
-            "summary": "合并分片并完成谱面登记",
+            "summary": "提交资源清单并完成谱面登记",
             "auth": "user",
             "params": [
               {
                 "name": "type",
-                "description": "chart-zip"
+                "description": "固定为 chart-zip"
               },
               {
                 "name": "action",
-                "description": "finalize"
+                "description": "固定为 finalize"
               },
               {
-                "name": "uploadId",
-                "description": ""
+                "name": "packageId",
+                "description": "init 返回包 ID"
               },
               {
-                "name": "key",
-                "description": ""
+                "name": "resources",
+                "description": "init 返回并补充 inline/key 的资源数组"
               },
               {
-                "name": "metadata",
-                "description": "谱面信息"
+                "name": "title/artist/charter/difficulty/level/bpm/offset/description",
+                "description": "谱面元数据"
+              },
+              {
+                "name": "allow_ai_learning",
+                "description": "boolean"
+              },
+              {
+                "name": "inline 文件",
+                "description": "multipart 字段，字段名由 inlineFieldName(path) 生成"
               }
             ],
-            "success": "{ data }",
-            "notes": null
+            "success": "{ message, id, packageId, warning? }",
+            "notes": "表单字段优先；缺失时使用包内元数据兜底。CommunityREM 的 meta.offset 为毫秒，入库自动转秒。"
+          },
+          {
+            "action": "(zip)",
+            "summary": "上传完整谱面 ZIP",
+            "auth": "user",
+            "params": [
+              {
+                "name": "type",
+                "description": "固定为 chart-zip"
+              },
+              {
+                "name": "file",
+                "description": "multipart ZIP 文件"
+              },
+              {
+                "name": "title/artist/charter/difficulty/level/bpm/offset/description",
+                "description": "谱面元数据"
+              },
+              {
+                "name": "allow_ai_learning",
+                "description": "boolean"
+              }
+            ],
+            "success": "{ message, id, packageId, warning? }",
+            "notes": "兼容整包上传；服务端解压后同样走 resources 清单与 R2 对象存储。"
           }
         ]
       }
@@ -2741,10 +2747,7 @@
             "description": "要执行的操作",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "(无)"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -2781,20 +2784,28 @@
         "x-actions": [
           {
             "action": "(无)",
-            "summary": "把 PhiChart / RPE 谱面转换为 Milracle 格式",
+            "summary": "获取谱面资源元数据（不在服务端转换或打包）",
             "auth": "public",
             "params": [
               {
-                "name": "url",
-                "description": "源 zip 地址"
+                "name": "chartId",
+                "description": "谱面 ID；PhiZone 可使用 pz- 前缀"
               },
               {
-                "name": "format",
-                "description": "目标格式"
+                "name": "source",
+                "description": "local|phizone，默认按 ID 判断"
+              },
+              {
+                "name": "includeChartJson",
+                "description": "1 时附带原始 chart JSON"
+              },
+              {
+                "name": "inlineCover",
+                "description": "1 时返回曲绘 data URL"
               }
             ],
-            "success": "{ data } / 二进制包",
-            "notes": null
+            "success": "{ data: { chartUrl, audioUrl, coverUrl, metaUrl, extraUrl, title, isZip, chartJson?, coverData? } }",
+            "notes": "CommunityREM 的音频与曲绘优先按内联 meta 解析；全部包内资源通过 /api/v2/charts?action=detail 的 assets_manifest 获取。download=1 或 format=zip 返回 403。"
           }
         ]
       }
@@ -3161,6 +3172,41 @@
           }
         }
       },
+      "ChartAsset": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "ZIP 内相对路径，CommunityREM 资源按此路径保留"
+          },
+          "key": {
+            "type": "string",
+            "description": "R2 对象键"
+          },
+          "url": {
+            "type": "string",
+            "description": "公开资源 URL"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "referenced": {
+            "type": "boolean",
+            "description": "是否被谱面或 extra.json 引用"
+          }
+        },
+        "required": [
+          "path",
+          "key",
+          "url",
+          "size",
+          "contentType"
+        ]
+      },
       "Chart": {
         "type": "object",
         "properties": {
@@ -3213,7 +3259,7 @@
           "assets_manifest": {
             "type": "array",
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/ChartAsset"
             }
           },
           "status": {
