@@ -11,7 +11,7 @@ import crypto from 'crypto';
 import AdmZip from 'adm-zip';
 import path from 'path';
 import { invalidateChartCaches } from '../_utils/chartCache.js';
-import { makePackageId, processChartPackage, sanitizeZipPath, contentTypeFor } from '../_utils/chartPack.js';
+import { makePackageId, processChartPackage, sanitizeZipPath, contentTypeFor, resolveChartUploadValues } from '../_utils/chartPack.js';
 import { applyCors } from '../_utils/http.js';
 
 /* eslint-env node */
@@ -536,6 +536,7 @@ export default async function handler(req, res) {
 
         const v = fields.allow_ai_learning?.[0];
         const allowAiLearning = v === true || v === 'true' || v === '1';
+        const chartValues = resolveChartUploadValues(fields, pkg.meta);
 
         const { rows } = await sql`
           INSERT INTO Charts (
@@ -544,19 +545,19 @@ export default async function handler(req, res) {
             meta_url, extra_url, assets_manifest
           )
           VALUES (
-            ${fields.title?.[0] || 'Untitled'},
-            ${fields.artist?.[0] || 'Unknown'},
-            ${fields.charter?.[0] || 'Unknown'},
-            ${fields.difficulty?.[0] || 'Easy'},
-            ${fields.level?.[0] || '1'},
-            ${fields.bpm?.[0] || null},
-            ${fields.offset?.[0] || 0},
+            ${chartValues.title},
+            ${chartValues.artist},
+            ${chartValues.charter},
+            ${chartValues.difficulty},
+            ${chartValues.level},
+            ${chartValues.bpm},
+            ${chartValues.offset},
             ${pkg.coverUrl},
             ${pkg.chartUrl},
             ${pkg.audioUrl},
             ${uploaderId},
             'pending',
-            ${fields.description?.[0] || ''},
+            ${chartValues.description},
             ${allowAiLearning},
             ${pkg.metaUrl},
             ${pkg.extraUrl},
@@ -652,6 +653,7 @@ export default async function handler(req, res) {
 
       const v = fields.allow_ai_learning?.[0];
       const allowAiLearning = v === true || v === 'true' || v === '1';
+      const chartValues = resolveChartUploadValues(fields, pkg.meta);
 
       const { rows } = await sql`
         INSERT INTO Charts (
@@ -660,19 +662,19 @@ export default async function handler(req, res) {
           meta_url, extra_url, assets_manifest
         )
         VALUES (
-          ${fields.title?.[0] || 'Untitled'},
-          ${fields.artist?.[0] || 'Unknown'},
-          ${fields.charter?.[0] || 'Unknown'},
-          ${fields.difficulty?.[0] || 'Easy'},
-          ${fields.level?.[0] || '1'},
-          ${fields.bpm?.[0] || null},
-          ${fields.offset?.[0] || 0},
+          ${chartValues.title},
+          ${chartValues.artist},
+          ${chartValues.charter},
+          ${chartValues.difficulty},
+          ${chartValues.level},
+          ${chartValues.bpm},
+          ${chartValues.offset},
           ${pkg.coverUrl},
           ${pkg.chartUrl},
           ${pkg.audioUrl},
           ${uploaderId},
           'pending',
-          ${fields.description?.[0] || ''},
+          ${chartValues.description},
           ${allowAiLearning},
           ${pkg.metaUrl},
           ${pkg.extraUrl},
