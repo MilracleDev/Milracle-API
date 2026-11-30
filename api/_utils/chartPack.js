@@ -331,12 +331,15 @@ export async function processChartPackage({ entries, packageId, upload }) {
 
   // 1. Sanitize every entry; drop directories and unsafe (absolute / `..`) ones.
   const safeAssets = [];
+  const seenPaths = new Set();
   for (const e of entries) {
     const rel = sanitizeZipPath(e.path);
     if (!rel) {
       warnings.push(`Skipped unsafe/directory zip entry: ${e.path}`);
       continue;
     }
+    if (seenPaths.has(rel)) throw new Error(`Duplicate normalized asset path: ${rel}`);
+    seenPaths.add(rel);
     safeAssets.push({ path: rel, data: e.data });
   }
   const byPath = new Map(safeAssets.map((a) => [a.path, a]));
@@ -358,16 +361,20 @@ export async function processChartPackage({ entries, packageId, upload }) {
   // 3. Resolve the chart first. REM resource paths are relative to this file,
   //    not to the zip root. Explicit meta.json references keep their legacy
   //    root-relative meaning; otherwise root chart.json wins deterministically.
-  let chartRel = meta.chart_file ? resolveAssetPath(meta.chart_file, safeAssets, '', 'chart') : null;
-  if (!chartRel) chartRel = selectChartAsset(safeAssets, warnings);
+  const explicitChart = meta.chart_file ? resolveAssetPath(meta.chart_file, safeAssets, '', 'chart') : null;
+  if (meta.chart_file && !explicitChart) throw new Error(`Chart reference not found: ${meta.chart_file}`);
+  const chartRel = explicitChart || selectChartAsset(safeAssets, warnings);
 
   let remChart = null;
-  if (!metaAsset && chartRel) {
+  if (chartRel) {
     try {
       const parsed = JSON.parse(byPath.get(chartRel).data.toString('utf8'));
       if (isRemChart(parsed)) {
         remChart = parsed;
-        meta = buildRemMeta(parsed, chartRel);
+        const remMeta = buildRemMeta(parsed, chartRel);
+        for (const [key, value] of Object.entries(remMeta)) {
+          if (meta[key] == null || meta[key] === '') meta[key] = value;
+        }
       }
     } catch {
       // normalizePlayableChartBuffer reports malformed chart JSON below.
@@ -391,10 +398,10 @@ export async function processChartPackage({ entries, packageId, upload }) {
   let coverRel = meta.image_file && !unsafeRemCover
     ? resolveAssetPath(meta.image_file, safeAssets, referenceBaseDir, 'cover') : null;
   if (remChart && hasAssetReference(meta.audio_file) && !audioRel && !unsafeRemAudio) {
-    warnings.push(`REM audio reference not found: ${String(meta.audio_file)}; falling back to file-type detection`);
+    throw new Error(`REM audio reference not found: ${String(meta.audio_file)}`);
   }
   if (remChart && hasAssetReference(meta.image_file) && !coverRel && !unsafeRemCover) {
-    warnings.push(`REM cover reference not found: ${String(meta.image_file)}; falling back to file-type detection`);
+    throw new Error(`REM cover reference not found: ${String(meta.image_file)}`);
   }
 
   if (!audioRel && !unsafeRemAudio) {
