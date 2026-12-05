@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import { pathToFileURL } from 'url';
-import { sql } from '@vercel/postgres';
+import { sql } from '../api/_utils/db.js';
 
 dotenv.config();
 const localEnvPath = path.resolve(process.cwd(), '.env.local');
@@ -101,6 +101,7 @@ async function run() {
   }
 
   console.log('All migrations applied');
+  process.exit(0);
 }
 
 run().catch(e => { console.error(e); process.exit(1); });

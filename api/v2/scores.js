@@ -1,14 +1,133 @@
 import logger from '../_utils/logger.js';
 /* eslint-env node */
-import { sql } from '@vercel/postgres';
+import { sql } from '../_utils/db.js';
 import jwt from 'jsonwebtoken';
 import { JWT_SECRET } from '../_utils/config.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import redis from '../_utils/redis.js';
+import cache, { singleflight } from '../_utils/cache.js';
+import localCache from '../_utils/localCache.js';
+import { invalidateScoreCaches } from '../_utils/scoreCache.js';
 
 // Handle all scores-related endpoints: /api/v2/scores?action=recent|leaderboard|user|upload
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
+
+function parsePagination(query, defaultLimit, maxLimit) {
+  const page = Math.max(1, parseInt(query.page, 10) || 1);
+  const rawLimit = parseInt(query.limit, 10);
+  const limit = Math.min(maxLimit, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : defaultLimit));
+  return { page, limit, offset: (page - 1) * limit };
+}
+
+function calculateRankAndReality(score, levelStr, perfect_big, perfect_small, great, good, bad, miss) {
+  let rank = 'F';
+  if (score >= 1000000 && score <= 1010000) rank = 'M';
+  else if (score >= 950000 && score < 1000000) rank = 'SS';
+  else if (score >= 850000 && score < 950000) rank = 'S';
+  else if (score >= 750000 && score < 850000) rank = 'A';
+  else if (score >= 650000 && score < 750000) rank = 'B';
+  else if (score >= 600000 && score < 650000) rank = 'C';
+
+  let achievement = null;
+  const totalNotes = perfect_big + perfect_small + great + good + bad + miss;
+
+  if (score === 1010000 && perfect_big === totalNotes && totalNotes > 0) {
+    achievement = 'R';
+  } else if (bad === 0 && miss === 0 && (perfect_big + perfect_small) === totalNotes && totalNotes > 0 && score < 1010000) {
+    achievement = 'AP';
+  } else if (bad === 0 && miss === 0 && totalNotes > 0 && !achievement) {
+    achievement = 'FC';
+  }
+
+  let level = parseFloat(levelStr);
+  if (String(levelStr || '').includes('+')) {
+    level = Math.floor(level) + 0.5;
+  }
+
+  let reality = 0;
+  if (rank === 'M') {
+    reality = level + 1.5;
+  } else if (rank === 'SS') {
+    const ratio = (score - 950000) / 50000;
+    reality = level + 1.0 + (ratio * 0.5);
+  } else if (rank === 'S') {
+    const ratio = (score - 850000) / 100000;
+    reality = level + (ratio * 1.0);
+  } else if (rank === 'A') {
+    const ratio = (score - 750000) / 100000;
+    reality = level * 0.67 * ratio;
+  } else if (rank === 'B') {
+    const ratio = (score - 650000) / 100000;
+    reality = level * 0.25 * ratio;
+  } else {
+    reality = 0;
+  }
+
+  reality = Math.round(reality * 100) / 100;
+  return { rank, reality, achievement };
+}
+
+/**
+ * Shared two-tier cache + stale-while-revalidate + singleflight reader for score lists.
+ */
+async function serveCachedScoreList({ res, cacheKey, redisTtl, localTtl = 30, label, loader }) {
+  try {
+    const localStart = Date.now();
+    const localHit = localCache.get(cacheKey);
+    const localMs = Date.now() - localStart;
+    if (localHit !== null) {
+      logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms hit`);
+      res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+      return res.status(200).json({ data: localHit });
+    }
+    logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms miss`);
+  } catch (e) {
+    console.warn('scores: local cache check failed', e && e.message ? e.message : e);
+  }
+
+  const cacheGetStart = Date.now();
+  const cached = await cache.get(cacheKey);
+  const cacheGetMs = Date.now() - cacheGetStart;
+  logger.info(`[timing:phase] scores cache_get ${cacheKey} ${cacheGetMs}ms ${cached !== null ? 'hit' : 'miss'}`);
+
+  const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
+  if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
+    const stale = localCache.get(cacheKey, true);
+    if (stale !== null) {
+      singleflight(`refresh:${cacheKey}`, async () => {
+        try {
+          const fresh = await loader();
+          await cache.set(cacheKey, fresh, redisTtl);
+          try { localCache.set(cacheKey, fresh, localTtl); } catch { /* best-effort */ }
+          logger.info(`scores: background refreshed ${label}`, cacheKey);
+        } catch { /* ignore */ }
+      });
+
+      logger.log(`scores: serving stale ${label} due to slow redis`, cacheKey);
+      res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+      return res.status(200).json({ data: stale });
+    }
+  }
+
+  if (cached !== null) {
+    try { localCache.set(cacheKey, cached, localTtl); } catch { /* best-effort */ }
+    res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+    return res.status(200).json({ data: cached });
+  }
+
+  const payload = await singleflight(cacheKey, async () => {
+    const rows = await loader();
+    await cache.set(cacheKey, rows, redisTtl);
+    return rows;
+  });
+
+  try { localCache.set(cacheKey, payload, localTtl); } catch { /* best-effort */ }
+  res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+  return res.status(200).json({ data: payload });
+}
 
 export default async function handler(req, res) {
   if (applyCors(req, res)) return;
@@ -33,79 +152,31 @@ export default async function handler(req, res) {
   }
 
   if (action === 'recent') {
-    // GET /api/v2/scores?action=recent
+    // GET /api/v2/scores?action=recent&page=1&limit=50
     try {
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
-      const cacheKey = redis.key('scores:recent');
-
-      // fast local cache
-      try {
-        const localStart = Date.now();
-        const localHit = localCache.get(cacheKey);
-        const localMs = Date.now() - localStart;
-        if (localHit) {
-          logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms hit`);
-          return res.status(200).json({ data: localHit });
-        }
-        logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms miss`);
-      } catch (e) { console.warn('scores: local cache check failed', e && e.message ? e.message : e); }
-
-      // remote cache check
-      const cacheGetStart = Date.now();
-      const cached = await cache.get(cacheKey);
-      const cacheGetMs = Date.now() - cacheGetStart;
-      logger.info(`[timing:phase] scores cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
-
-      const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
-        const stale = localCache.get(cacheKey, true);
-        if (stale) {
-          // background refresh
-          (async () => {
-            try {
-              const { rows } = await sql`
-                SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
-                       u.username,
-                       c.title as chart_title
-                FROM Scores s
-                JOIN Users u ON s.user_id = u.id
-                JOIN Charts c ON s.chart_id = c.id
-                ORDER BY s.created_at DESC
-                LIMIT 50;
-              `;
-              await cache.set(cacheKey, rows, 30);
-              try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ }
-              logger.info('scores: background refreshed recent list', cacheKey);
-            } catch { /* ignore */ }
-          })();
-
-          logger.log('scores: serving stale recent due to slow redis', cacheKey);
-          return res.status(200).json({ data: stale });
-        }
-      }
-
-      if (cached) {
-        try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
-        return res.status(200).json({ data: cached });
-      }
-
-      const payload = await cache.fetchOrSet(cacheKey, async () => {
-        const { rows } = await sql`
-          SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
-                 u.username,
-                 c.title as chart_title
-          FROM Scores s
-          JOIN Users u ON s.user_id = u.id
-          JOIN Charts c ON s.chart_id = c.id
-          ORDER BY s.created_at DESC
-          LIMIT 50;
-        `;
-        return rows;
-      }, 30); // short-lived cache
-
-      try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
-      return res.status(200).json({ data: payload });
+      const { page, limit, offset } = parsePagination(req.query, 50, 100);
+      const cacheKey = redis.key(`scores:recent:p${page}:l${limit}`);
+      return await serveCachedScoreList({
+        res,
+        cacheKey,
+        redisTtl: 30,
+        localTtl: 15,
+        label: 'recent list',
+        loader: async () => {
+          const { rows } = await sql.query(
+            `SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
+                    u.username,
+                    c.title as chart_title
+             FROM Scores s
+             JOIN Users u ON s.user_id = u.id
+             JOIN Charts c ON s.chart_id = c.id
+             ORDER BY s.created_at DESC
+             LIMIT $1 OFFSET $2`,
+            [limit, offset]
+          );
+          return rows;
+        },
+      });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Internal Server Error' });
@@ -113,75 +184,33 @@ export default async function handler(req, res) {
   }
 
   if (action === 'leaderboard') {
-    // GET /api/v2/scores?action=leaderboard&chartId=123
+    // GET /api/v2/scores?action=leaderboard&chartId=123&page=1&limit=100
     if (!chartId) {
       return res.status(400).json({ error: 'Chart ID is required' });
     }
 
     try {
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
-      const cacheKey = redis.key(`scores:leaderboard:chart:${chartId}`);
-
-      try {
-        const localStart = Date.now();
-        const localHit = localCache.get(cacheKey);
-        const localMs = Date.now() - localStart;
-        if (localHit) {
-          logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms hit`);
-          return res.status(200).json({ data: localHit });
-        }
-        logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms miss`);
-      } catch (e) { console.warn('scores: local cache check failed', e && e.message ? e.message : e); }
-
-      const cacheGetStart = Date.now();
-      const cached = await cache.get(cacheKey);
-      const cacheGetMs = Date.now() - cacheGetStart;
-      logger.info(`[timing:phase] scores cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
-      const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
-        const stale = localCache.get(cacheKey, true);
-        if (stale) {
-          (async () => {
-            try {
-              const { rows } = await sql`
-                SELECT s.score, s.acc, s.rank, s.reality, s.achievement, u.username, s.created_at
-                FROM Scores s
-                JOIN Users u ON s.user_id = u.id
-                WHERE s.chart_id = ${chartId}
-                ORDER BY s.score DESC, s.created_at ASC
-                LIMIT 100;
-              `;
-              await cache.set(cacheKey, rows, 60);
-              try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ }
-              logger.info('scores: background refreshed leaderboard', cacheKey);
-            } catch { /* ignore */ }
-          })();
-
-          logger.log('scores: serving stale leaderboard due to slow redis', cacheKey);
-          return res.status(200).json({ data: stale });
-        }
-      }
-
-      if (cached) {
-        try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
-        return res.status(200).json({ data: cached });
-      }
-
-      const payload = await cache.fetchOrSet(cacheKey, async () => {
-        const { rows } = await sql`
-          SELECT s.score, s.acc, s.rank, s.reality, s.achievement, u.username, s.created_at
-          FROM Scores s
-          JOIN Users u ON s.user_id = u.id
-          WHERE s.chart_id = ${chartId}
-          ORDER BY s.score DESC, s.created_at ASC
-          LIMIT 100;
-        `;
-        return rows;
-      }, 60);
-
-      try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
-      return res.status(200).json({ data: payload });
+      const { page, limit, offset } = parsePagination(req.query, 100, 200);
+      const cacheKey = redis.key(`scores:leaderboard:chart:${chartId}:p${page}:l${limit}`);
+      return await serveCachedScoreList({
+        res,
+        cacheKey,
+        redisTtl: 60,
+        localTtl: 30,
+        label: 'leaderboard',
+        loader: async () => {
+          const { rows } = await sql.query(
+            `SELECT s.score, s.acc, s.rank, s.reality, s.achievement, u.username, s.created_at
+             FROM Scores s
+             JOIN Users u ON s.user_id = u.id
+             WHERE s.chart_id = $1
+             ORDER BY s.score DESC, s.created_at ASC
+             LIMIT $2 OFFSET $3`,
+            [chartId, limit, offset]
+          );
+          return rows;
+        },
+      });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Internal Server Error' });
@@ -189,76 +218,33 @@ export default async function handler(req, res) {
   }
 
   if (action === 'user') {
-    // GET /api/v2/scores?action=user&user_id=123
+    // GET /api/v2/scores?action=user&user_id=123&page=1&limit=50
     if (!user_id) return res.status(400).json({ error: 'User ID required' });
 
     try {
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
-      const cacheKey = redis.key(`scores:user:${user_id}`);
-
-      try {
-        const localStart = Date.now();
-        const localHit = localCache.get(cacheKey);
-        const localMs = Date.now() - localStart;
-        if (localHit) {
-          logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms hit`);
-          return res.status(200).json({ data: localHit });
-        }
-        logger.info(`[timing:phase] scores local_cache_get ${cacheKey} ${localMs}ms miss`);
-      } catch (e) { console.warn('scores: local cache check failed', e && e.message ? e.message : e); }
-
-      const cacheGetStart = Date.now();
-      const cached = await cache.get(cacheKey);
-      const cacheGetMs = Date.now() - cacheGetStart;
-      logger.info(`[timing:phase] scores cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
-
-      const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
-        const stale = localCache.get(cacheKey, true);
-        if (stale) {
-          (async () => {
-            try {
-              const { rows } = await sql`
-                SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
-                       c.title as chart_title, c.cover_url
-                FROM Scores s
-                JOIN Charts c ON s.chart_id = c.id
-                WHERE s.user_id = ${user_id}
-                ORDER BY s.created_at DESC
-              `;
-              rows.forEach(rewriteUrlsInObject);
-              await cache.set(cacheKey, rows, 60);
-              try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ }
-              logger.info('scores: background refreshed user scores', cacheKey);
-            } catch { /* ignore */ }
-          })();
-
-          logger.log('scores: serving stale user scores due to slow redis', cacheKey);
-          return res.status(200).json({ data: stale });
-        }
-      }
-
-      if (cached) {
-        try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
-        return res.status(200).json({ data: cached });
-      }
-
-      const payload = await cache.fetchOrSet(cacheKey, async () => {
-        const { rows } = await sql`
-          SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
-                 c.title as chart_title, c.cover_url
-          FROM Scores s
-          JOIN Charts c ON s.chart_id = c.id
-          WHERE s.user_id = ${user_id}
-          ORDER BY s.created_at DESC
-        `;
-        rows.forEach(rewriteUrlsInObject);
-        return rows;
-      }, 60);
-
-      try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
-      return res.status(200).json({ data: payload });
+      const { page, limit, offset } = parsePagination(req.query, 50, 200);
+      const cacheKey = redis.key(`scores:user:${user_id}:p${page}:l${limit}`);
+      return await serveCachedScoreList({
+        res,
+        cacheKey,
+        redisTtl: 60,
+        localTtl: 30,
+        label: 'user scores',
+        loader: async () => {
+          const { rows } = await sql.query(
+            `SELECT s.id, s.score, s.acc, s.rank, s.reality, s.achievement, s.created_at,
+                    c.title as chart_title, c.cover_url
+             FROM Scores s
+             JOIN Charts c ON s.chart_id = c.id
+             WHERE s.user_id = $1
+             ORDER BY s.created_at DESC
+             LIMIT $2 OFFSET $3`,
+            [user_id, limit, offset]
+          );
+          rows.forEach(rewriteUrlsInObject);
+          return rows;
+        },
+      });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Internal Server Error' });
@@ -309,71 +295,6 @@ export default async function handler(req, res) {
       }
 
       const levelStr = chartRows[0].level;
-
-      function calculateRankAndReality(score, levelStr, perfect_big, perfect_small, great, good, bad, miss) {
-        // Determine rank based on score ranges
-        let rank = 'F';
-        if (score >= 1000000 && score <= 1010000) rank = 'M'; // Milthm
-        else if (score >= 950000 && score < 1000000) rank = 'SS';
-        else if (score >= 850000 && score < 950000) rank = 'S';
-        else if (score >= 750000 && score < 850000) rank = 'A';
-        else if (score >= 650000 && score < 750000) rank = 'B';
-        else if (score >= 600000 && score < 650000) rank = 'C';
-
-        // Determine special achievements
-        let achievement = null;
-        const totalNotes = perfect_big + perfect_small + great + good + bad + miss;
-
-        if (score === 1010000 && perfect_big === totalNotes && totalNotes > 0) {
-          achievement = 'R'; // Rhythm of Rain - 所有音符均为大Perfect
-        } else if (bad === 0 && miss === 0 && (perfect_big + perfect_small) === totalNotes && totalNotes > 0 && score < 1010000) {
-          achievement = 'AP'; // All Perfect - 所有音符均为Perfect且未达成R评
-        } else if (bad === 0 && miss === 0 && totalNotes > 0 && !achievement) {
-          achievement = 'FC'; // Full Combo - 所有音符均无Bad/Miss判定且未AP
-        }
-
-        // Parse level (e.g., "12", "12+")
-        let level = parseFloat(levelStr);
-        if (levelStr.includes('+')) {
-          level = Math.floor(level) + 0.5;
-        }
-
-        // Calculate Reality based on rank
-        let reality = 0;
-        if (rank === 'M') {
-          // Milthm: 谱面难度等级+1.5
-          reality = level + 1.5;
-        } else if (rank === 'SS') {
-          // SS: 谱面难度等级+ 1~1.5
-          // 线性插值: 950000 → +1.0, 1000000 → +1.5
-          const ratio = (score - 950000) / 50000; // 0 to 1
-          reality = level + 1.0 + (ratio * 0.5);
-        } else if (rank === 'S') {
-          // S: 谱面难度等级+ 0~1
-          const ratio = (score - 850000) / 100000;
-          reality = level + (ratio * 1.0);
-        } else if (rank === 'A') {
-          // A: 少于谱面难度等级×67%
-          const ratio = (score - 750000) / 100000;
-          reality = level * 0.67 * ratio;
-        } else if (rank === 'B') {
-          // B: 少于谱面难度等级×25%
-          const ratio = (score - 650000) / 100000;
-          reality = level * 0.25 * ratio;
-        } else if (rank === 'C') {
-          // C: Reality正好为0
-          reality = 0;
-        } else {
-          // F: 0
-          reality = 0;
-        }
-
-        // Round to 2 decimal places
-        reality = Math.round(reality * 100) / 100;
-
-        return { rank, reality, achievement };
-      }
-
       const { rank, reality, achievement } = calculateRankAndReality(
         score,
         levelStr,
@@ -399,14 +320,9 @@ export default async function handler(req, res) {
         RETURNING *
       `;
 
-      // Invalidate leaderboard and user caches for freshness
+      // Invalidate leaderboard, recent, and user caches for freshness
       try {
-        const cache = (await import('../_utils/cache.js')).default;
-        const localCache = (await import('../_utils/localCache.js')).default;
-        await cache.del(redis.key(`scores:user:${userId}`));
-        await cache.del(redis.key(`scores:leaderboard:chart:${chartId}`));
-        await cache.invalidatePattern('scores:recent');
-        try { localCache.delPrefix('scores:'); } catch { /* best-effort: ignore */ }
+        await invalidateScoreCaches({ userId, chartId, includeRecent: true });
       } catch (e) { console.warn('Cache invalidate after score upload failed', e && e.message ? e.message : e); }
 
       return res.status(201).json({

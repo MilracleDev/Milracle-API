@@ -11,6 +11,8 @@ import crypto from 'crypto';
 import AdmZip from 'adm-zip';
 import path from 'path';
 import { invalidateChartCaches } from '../_utils/chartCache.js';
+import cache from '../_utils/cache.js';
+import localCache from '../_utils/localCache.js';
 import { makePackageId, processChartPackage, sanitizeZipPath, contentTypeFor, resolveChartUploadValues } from '../_utils/chartPack.js';
 import { applyCors } from '../_utils/http.js';
 
@@ -567,7 +569,11 @@ export default async function handler(req, res) {
         `;
 
         try {
-          await invalidateChartCaches(rows[0].id);
+          await Promise.allSettled([
+            invalidateChartCaches(rows[0].id),
+            cache.invalidatePattern(`users:detail:${uploaderId}:*`),
+          ]);
+          try { localCache.delPrefix('users:'); } catch { /* best-effort */ }
         } catch (cacheError) {
           console.error('Cache invalidation error after chart finalize:', cacheError);
         }
@@ -684,7 +690,11 @@ export default async function handler(req, res) {
       `;
 
       try {
-        await invalidateChartCaches(rows[0].id);
+        await Promise.allSettled([
+          invalidateChartCaches(rows[0].id),
+          cache.invalidatePattern(`users:detail:${uploaderId}:*`),
+        ]);
+        try { localCache.delPrefix('users:'); } catch { /* best-effort */ }
       } catch (cacheError) {
         console.error('Cache invalidation error after chart upload:', cacheError);
       }
@@ -752,7 +762,11 @@ export default async function handler(req, res) {
 
 
       try {
-        await invalidateChartCaches(rows[0].id);
+        await Promise.allSettled([
+          invalidateChartCaches(rows[0].id),
+          cache.invalidatePattern(`users:detail:${user.id}:*`),
+        ]);
+        try { localCache.delPrefix('users:'); } catch { /* best-effort */ }
       } catch (cacheError) {
         console.error('Cache invalidation error after chart upload:', cacheError);
       }

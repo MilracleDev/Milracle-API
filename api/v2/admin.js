@@ -1,5 +1,6 @@
 import logger from '../_utils/logger.js';
 import { invalidateChartCaches } from '../_utils/chartCache.js';
+import { invalidateScoreCaches } from '../_utils/scoreCache.js';
 import { sql } from '@vercel/postgres';
 import redis from '../_utils/redis.js';
 import { verifyToken } from '../_utils/auth.js';
@@ -257,7 +258,10 @@ export default async function handler(req, res) {
         logger.log('admin:charts PUT payload:', req.body);
         await sql`UPDATE Charts SET status = ${status} WHERE id = ${chartId}`;
         try {
-          await invalidateChartCaches(chartId, { includeHistory: false });
+          await Promise.allSettled([
+            invalidateChartCaches(chartId, { includeHistory: false }),
+            invalidateScoreCaches({ chartId, includeRecent: true, includeAllUsers: true }),
+          ]);
         } catch (e) { console.warn('Cache invalidate after admin update', e && e.message ? e.message : e); }
         return res.status(200).json({ message: 'Chart updated successfully' });
       } catch (error) {

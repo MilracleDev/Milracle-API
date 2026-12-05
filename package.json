@@ -21,7 +21,7 @@
     "clean:codes": "node scripts/clean-expired-codes.js",
     "check:openapi": "node scripts/validate-openapi.js",
     "check:modules": "node scripts/selftest-modules.mjs",
-    "check:all": "node scripts/selftest-modules.mjs && node scripts/validate-openapi.js && node --test scripts/test-chart-pack.mjs",
+    "check:all": "node scripts/selftest-modules.mjs && node scripts/validate-openapi.js && node --test scripts/test-chart-pack.mjs scripts/test-api-performance.mjs",
     "docs": "node scripts/gen-api-docs.mjs && node scripts/validate-openapi.js"
   },
   "dependencies": {

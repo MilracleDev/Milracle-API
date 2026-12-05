@@ -6,7 +6,7 @@ process.env.NODE_ENV = 'production';
 const handlers = ['auth', 'user', 'charts', 'scores', 'records', 'resource_packs',
   'studio', 'tickets', 'content', 'admin', 'upload', 'convert-zip'];
 const utils = ['redis', 'cache', 'localCache', 'respond', 'config', 'http', 'auth',
-  'logger', 'chartCache', 'auditLog', 'r2', 'timing', 'milracleCrypto', 'mrp', 'asar'];
+  'logger', 'db', 'chartCache', 'scoreCache', 'auditLog', 'r2', 'timing', 'milracleCrypto', 'mrp', 'asar'];
 
 let bad = 0;
 for (const f of handlers) {

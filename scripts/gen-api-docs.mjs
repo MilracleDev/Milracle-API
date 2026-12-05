@@ -162,11 +162,12 @@ const CATALOG = [
     tag: '成绩 (Scores)',
     methods: {
       get: [
-        { action: 'recent', summary: '最近成绩', auth: 'public', params: [], ok: '{ data }' },
-        { action: 'leaderboard', summary: '谱面排行榜', auth: 'public',
-          params: [['chartId', '谱面 ID']], ok: '{ data }' },
-        { action: 'user', summary: '某用户的成绩列表', auth: 'public',
-          params: [['user_id', '用户 ID']], ok: '{ data }' },
+        { action: 'recent', summary: '最近成绩（分页）', auth: 'public',
+          params: [['page', '页码（默认 1）'], ['limit', '每页条数（默认 50，≤100）']], ok: '{ data }' },
+        { action: 'leaderboard', summary: '谱面排行榜（分页）', auth: 'public',
+          params: [['chartId', '谱面 ID'], ['page', '页码（默认 1）'], ['limit', '每页条数（默认 100，≤200）']], ok: '{ data }' },
+        { action: 'user', summary: '某用户的成绩列表（分页）', auth: 'public',
+          params: [['user_id', '用户 ID'], ['page', '页码（默认 1）'], ['limit', '每页条数（默认 50，≤200）']], ok: '{ data }' },
       ],
       post: [
         { action: 'upload', summary: '上传成绩', auth: 'user',

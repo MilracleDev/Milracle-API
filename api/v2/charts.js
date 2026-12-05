@@ -1,15 +1,19 @@
-import { sql } from '@vercel/postgres';
+import { sql } from '../_utils/db.js';
 import redis from '../_utils/redis.js';
+import cache, { singleflight } from '../_utils/cache.js';
 import { verifyToken } from '../_utils/auth.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import logger from '../_utils/logger.js';
 import localCache from '../_utils/localCache.js';
 import { CHARTS_CACHE_VERSION, chartDetailCacheKey, invalidateChartCaches } from '../_utils/chartCache.js';
+import { invalidateScoreCaches } from '../_utils/scoreCache.js';
 
 // Handle all charts-related endpoints: /api/v2/charts?action=list|detail|delete&id=...
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
 import { serverError } from '../_utils/respond.js';
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
 
 
 // chartlikes 表是否存在：进程内只确认一次。
@@ -176,45 +180,17 @@ export default async function handler(req, res) {
         whereClause += " AND c.status = 'approved'";
       }
 
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
       // 缓存键必须包含 status：否则 ?status=pending 与默认（approved）会共用同一份缓存，
       // 审核端会拿到错误的列表数据。
       const cacheKey = currentUser
         ? redis.key(`charts:list:${CHARTS_CACHE_VERSION}:${currentUser.id}:${currentUser.role}:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:status:${statusQuery || 'default'}:${page}:${limit}`)
         : redis.key(`charts:list:${CHARTS_CACHE_VERSION}:public:${isOldest ? 'oldest' : 'newest'}:uploader:${uploaderId || 'all'}:q:${q || ''}:published:${publishedFilter || ''}:status:${statusQuery || 'default'}:${page}:${limit}`);
+      const cacheControlHeader = currentUser ? 'private, no-store' : PUBLIC_CACHE_CONTROL;
 
-      try {
-        // Try fast local cache first
-        const localStart = Date.now();
-        const localHit = localCache.get(cacheKey);
-        const localMs = Date.now() - localStart;
-        if (localHit) {
-          logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms hit`);
-          normalizeChartRows(localHit);
-          (localHit || []).forEach(rewriteUrlsInObject);
-          return res.status(200).json({ data: localHit });
-        }
-        logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms miss`);
-
-        const cacheGetStart = Date.now();
-        const cached = await cache.get(cacheKey);
-        const cacheGetMs = Date.now() - cacheGetStart;
-        logger.info(`[timing:phase] charts cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
-
-        if (cached !== null) {
-          normalizeChartRows(cached);
-          (cached || []).forEach(rewriteUrlsInObject);
-          try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
-          return res.status(200).json({ data: cached });
-        }
-
-        // Cache miss -> run DB query
-        params.push(limit);
-        const limitIdx = paramIndex++;
-        params.push(offset);
-        const offsetIdx = paramIndex++;
-
+      const loadChartsList = async () => {
+        const listParams = [...params, limit, offset];
+        const limitIdx = paramIndex;
+        const offsetIdx = paramIndex + 1;
         const orderBy = isOldest ? 'ASC' : 'DESC';
 
         const queryString = `
@@ -227,15 +203,65 @@ export default async function handler(req, res) {
         `;
 
         const dbStart = Date.now();
-        const { rows } = await sql.query(queryString, params);
+        const { rows } = await sql.query(queryString, listParams);
         const dbMs = Date.now() - dbStart;
         logger.info(`[timing:phase] charts db_query ${cacheKey} ${dbMs}ms`);
 
-        // 显式 TTL：默认 DEFAULT_TTL 为 24h，列表缓存过久会在失效逻辑漏掉时长期返回脏数据。
-        try { await cache.set(cacheKey, rows, 300); try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ } } catch (e) { console.warn('Cache set failed for', cacheKey, e && e.message ? e.message : e); }
-
         normalizeChartRows(rows);
         rows.forEach(rewriteUrlsInObject);
+        return rows;
+      };
+
+      try {
+        // Try fast local cache first
+        const localStart = Date.now();
+        const localHit = localCache.get(cacheKey);
+        const localMs = Date.now() - localStart;
+        if (localHit) {
+          logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms hit`);
+          res.setHeader('Cache-Control', cacheControlHeader);
+          return res.status(200).json({ data: localHit });
+        }
+        logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms miss`);
+
+        const cacheGetStart = Date.now();
+        const cached = await cache.get(cacheKey);
+        const cacheGetMs = Date.now() - cacheGetStart;
+        logger.info(`[timing:phase] charts cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
+
+        const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
+        if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
+          const stale = localCache.get(cacheKey, true);
+          if (stale) {
+            singleflight(`refresh:${cacheKey}`, async () => {
+              try {
+                const fresh = await loadChartsList();
+                await cache.set(cacheKey, fresh, 300);
+                try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort */ }
+              } catch { /* ignore */ }
+            });
+            res.setHeader('Cache-Control', cacheControlHeader);
+            return res.status(200).json({ data: stale });
+          }
+        }
+
+        if (cached !== null) {
+          normalizeChartRows(cached);
+          (cached || []).forEach(rewriteUrlsInObject);
+          try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
+          res.setHeader('Cache-Control', cacheControlHeader);
+          return res.status(200).json({ data: cached });
+        }
+
+        const rows = await singleflight(cacheKey, async () => {
+          const fresh = await loadChartsList();
+          // 显式 TTL：默认 DEFAULT_TTL 为 24h，列表缓存过久会在失效逻辑漏掉时长期返回脏数据。
+          try { await cache.set(cacheKey, fresh, 300); } catch (e) { console.warn('Cache set failed for', cacheKey, e && e.message ? e.message : e); }
+          return fresh;
+        });
+
+        try { localCache.set(cacheKey, rows, 30); } catch { /* best-effort: ignore */ }
+        res.setHeader('Cache-Control', cacheControlHeader);
         return res.status(200).json({ data: rows });
       } catch (error) {
         console.error('charts:list error:', error);
@@ -266,56 +292,71 @@ export default async function handler(req, res) {
     }
 
     try {
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
       const cacheKeyDetail = chartDetailCacheKey(id);
       let chart = null;
-      try {
-        const localStart = Date.now();
-        const localHit = localCache.get(cacheKeyDetail);
-        const localMs = Date.now() - localStart;
-        if (localHit) {
-          logger.info(`[timing:phase] charts detail local_cache_get ${cacheKeyDetail} ${localMs}ms hit`);
-          chart = localHit;
+
+      const loadChartDetail = async () => {
+        const dbStart = Date.now();
+        const hasLikesTable = await chartLikesTableExists();
+        const { rows } = hasLikesTable
+          ? await sql.query(
+              `SELECT c.*, u.username as uploader_name, u.avatar_url as uploader_avatar,
+                      (SELECT COUNT(*) FROM chartlikes cl WHERE cl.chart_id = c.id)::int AS live_like_count
+               FROM Charts c
+               LEFT JOIN Users u ON c.uploader_id = u.id
+               WHERE c.id = $1`,
+              [id]
+            )
+          : await sql.query(
+              `SELECT c.*, u.username as uploader_name, u.avatar_url as uploader_avatar
+               FROM Charts c
+               LEFT JOIN Users u ON c.uploader_id = u.id
+               WHERE c.id = $1`,
+              [id]
+            );
+        const dbMs = Date.now() - dbStart;
+        logger.info(`[timing:phase] charts detail db_query ${cacheKeyDetail} ${dbMs}ms`);
+        if (rows.length === 0) return null;
+        const row = rows[0];
+        if (hasLikesTable) {
+          row.like_count = parseInt(row.live_like_count || 0, 10);
+          delete row.live_like_count;
         } else {
-          logger.info(`[timing:phase] charts detail local_cache_get ${cacheKeyDetail} ${localMs}ms miss`);
-          const cacheGetStart = Date.now();
-          const cached = await cache.get(cacheKeyDetail);
-          const cacheGetMs = Date.now() - cacheGetStart;
-          logger.info(`[timing:phase] charts detail cache_get ${cacheKeyDetail} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
-          if (cached !== null) {
-            chart = cached;
-            try { localCache.set(cacheKeyDetail, cached, 30); } catch { /* best-effort: ignore */ }
-          } else {
-            const dbStart = Date.now();
-            const { rows } = await sql`
-              SELECT c.*, u.username as uploader_name, u.avatar_url as uploader_avatar
-              FROM Charts c
-              LEFT JOIN Users u ON c.uploader_id = u.id
-              WHERE c.id = ${id}
-            `;
-            const dbMs = Date.now() - dbStart;
-            logger.info(`[timing:phase] charts detail db_query ${cacheKeyDetail} ${dbMs}ms`);
-            if (rows.length === 0) return res.status(404).json({ error: 'Chart not found' });
-            chart = rows[0];
-            try { await cache.set(cacheKeyDetail, chart); try { localCache.set(cacheKeyDetail, chart, 30); } catch { /* best-effort: ignore */ } } catch (e) { console.warn('Cache set failed for charts:detail', e && e.message ? e.message : e); }
+          row.like_count = parseInt(row.like_count || 0, 10);
+        }
+        normalizeChartRow(row);
+        rewriteUrlsInObject(row);
+        return row;
+      };
+
+      const localStart = Date.now();
+      const localHit = localCache.get(cacheKeyDetail);
+      const localMs = Date.now() - localStart;
+      if (localHit) {
+        logger.info(`[timing:phase] charts detail local_cache_get ${cacheKeyDetail} ${localMs}ms hit`);
+        chart = localHit;
+      } else {
+        logger.info(`[timing:phase] charts detail local_cache_get ${cacheKeyDetail} ${localMs}ms miss`);
+        const cacheGetStart = Date.now();
+        const cached = await cache.get(cacheKeyDetail);
+        const cacheGetMs = Date.now() - cacheGetStart;
+        logger.info(`[timing:phase] charts detail cache_get ${cacheKeyDetail} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
+        if (cached !== null) {
+          normalizeChartRow(cached);
+          rewriteUrlsInObject(cached);
+          chart = cached;
+          try { localCache.set(cacheKeyDetail, cached, 30); } catch { /* best-effort: ignore */ }
+        } else {
+          chart = await singleflight(cacheKeyDetail, async () => {
+            const loaded = await loadChartDetail();
+            if (!loaded) return null;
+            try { await cache.set(cacheKeyDetail, loaded, 300); } catch (e) { console.warn('Cache set failed for charts:detail', e && e.message ? e.message : e); }
+            return loaded;
+          });
+          if (chart) {
+            try { localCache.set(cacheKeyDetail, chart, 30); } catch { /* best-effort: ignore */ }
           }
         }
-      } catch (e) {
-        console.warn('charts:detail timing instrumentation error', e && e.message ? e.message : e);
-        // fallback to previous behavior
-        const cache2 = (await import('../_utils/cache.js')).default;
-        const cacheKeyDetail2 = redis.key(`charts:detail:${id}`);
-        chart = await cache2.fetchOrSet(cacheKeyDetail2, async () => {
-          const { rows } = await sql`
-            SELECT c.*, u.username as uploader_name, u.avatar_url as uploader_avatar
-            FROM Charts c
-            LEFT JOIN Users u ON c.uploader_id = u.id
-            WHERE c.id = ${id}
-          `;
-          if (rows.length === 0) return null;
-          return rows[0];
-        });
       }
 
       if (!chart) {
@@ -353,32 +394,36 @@ export default async function handler(req, res) {
         }
       }
 
-      // Get like count and check if current user has liked
-      try {
-        if (await chartLikesTableExists()) {
-          // 点赞数 + 当前用户是否点赞合并成一条查询：
-          // 驱动里每次 sql`` 都是一条全新 neon 连接（VercelPool.sql 每次重建客户端），
-          // 少一次往返就是实打实省一次连接建立 + 网络延迟。
-          const { rows: likeRows } = await sql`
-            SELECT
-              (SELECT COUNT(*) FROM chartlikes WHERE chart_id = ${id})::int AS like_count,
-              EXISTS (
-                SELECT 1 FROM chartlikes WHERE chart_id = ${id} AND user_id = ${currentUser ? currentUser.id : null} LIMIT 1
-              ) AS is_liked
-          `;
-          chart.like_count = parseInt(likeRows[0]?.like_count || 0, 10);
-          chart.is_liked = !!(currentUser && likeRows[0]?.is_liked);
-        } else {
-          chart.like_count = 0;
+      // Only query chartlikes per-user when authenticated (anonymous hits already have cached like_count & is_liked=false -> 0 DB queries!)
+      if (currentUser) {
+        try {
+          if (await chartLikesTableExists()) {
+            const { rows: likeRows } = await sql.query(
+              `SELECT
+                 (SELECT COUNT(*) FROM chartlikes WHERE chart_id = $1)::int AS like_count,
+                 EXISTS (SELECT 1 FROM chartlikes WHERE chart_id = $1 AND user_id = $2 LIMIT 1) AS is_liked`,
+              [id, currentUser.id]
+            );
+            chart.like_count = parseInt(likeRows[0]?.like_count || 0, 10);
+            chart.is_liked = !!(likeRows[0]?.is_liked);
+          } else {
+            chart.like_count = parseInt(chart.like_count || 0, 10);
+            chart.is_liked = false;
+          }
+        } catch (e) {
+          console.warn('chartlikes lookup failed, using defaults:', e && e.message ? e.message : e);
+          chart.like_count = parseInt(chart.like_count || 0, 10);
           chart.is_liked = false;
         }
-      } catch (e) {
-        console.warn('chartlikes lookup failed, using defaults:', e && e.message ? e.message : e);
-        chart.like_count = 0;
+        res.setHeader('Cache-Control', 'private, no-store');
+      } else {
+        chart.like_count = parseInt(chart.like_count || 0, 10);
         chart.is_liked = false;
+        if (chart.status === 'approved') {
+          res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+        }
       }
 
-      // Apply runtime CDN rewrite to the returned chart object
       rewriteUrlsInObject(chart);
       return res.status(200).json({ data: chart });
     } catch (error) {
@@ -392,11 +437,6 @@ export default async function handler(req, res) {
     if (req.method !== 'GET') return res.status(405).end();
     if (!id) return res.status(400).json({ error: 'Chart ID is required' });
     try {
-      // Ensure chart exists before attempting to cache
-      const { rows: chartRows } = await sql`SELECT id, created_at, uploader_id FROM Charts WHERE id = ${id}`;
-      if (!chartRows || chartRows.length === 0) return res.status(404).json({ error: 'Chart not found' });
-
-      const cache = (await import('../_utils/cache.js')).default;
       const cacheKey = redis.key(`charts:history:${id}`);
 
       // Fast path: return from in-process cache if available
@@ -406,6 +446,7 @@ export default async function handler(req, res) {
         const localMs = Date.now() - localStart;
         if (localHit) {
           logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms hit`);
+          res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
           return res.status(200).json({ data: localHit });
         }
         logger.info(`[timing:phase] charts local_cache_get ${cacheKey} ${localMs}ms miss`);
@@ -413,34 +454,36 @@ export default async function handler(req, res) {
         console.warn('charts: local cache check failed', e && e.message ? e.message : e);
       }
 
+      // Ensure chart exists before attempting to cache
+      const { rows: chartRows } = await sql`SELECT id, created_at, uploader_id FROM Charts WHERE id = ${id}`;
+      if (!chartRows || chartRows.length === 0) return res.status(404).json({ error: 'Chart not found' });
+
       const events = await cache.fetchOrSet(cacheKey, async () => {
-        // 1) votes
-        const { rows: votes } = await sql`
-          SELECT v.vote, v.created_at, v.voter_id, u.username as voter_name
-          FROM ChartVotes v
-          JOIN Users u ON u.id = v.voter_id
-          WHERE v.chart_id = ${id}
-          ORDER BY v.created_at ASC
-        `;
-
-        // 2) publish requests
-        const { rows: prs } = await sql`
-          SELECT pr.id, pr.requested_by, ru.username as requester_name, pr.requested_at, pr.processed, pr.processed_by, pu.username as processed_by_name, pr.processed_at, pr.approved
-          FROM PublishRequests pr
-          LEFT JOIN Users ru ON ru.id = pr.requested_by
-          LEFT JOIN Users pu ON pu.id = pr.processed_by
-          WHERE pr.chart_id = ${id}
-          ORDER BY pr.requested_at ASC
-        `;
-
-        // 3) audit log（delete/moderate/studio 等管理操作）
-        const { rows: auditLogs } = await sql`
-          SELECT a.chart_id, a.actor_id, u.username as actor_name, a.action, a.detail, a.created_at
-          FROM ChartAuditLog a
-          LEFT JOIN Users u ON u.id = a.actor_id
-          WHERE a.chart_id = ${id}
-          ORDER BY a.created_at ASC
-        `;
+        // Run all 3 history queries concurrently instead of 3 sequential round trips
+        const [{ rows: votes }, { rows: prs }, { rows: auditLogs }] = await Promise.all([
+          sql`
+            SELECT v.vote, v.created_at, v.voter_id, u.username as voter_name
+            FROM ChartVotes v
+            JOIN Users u ON u.id = v.voter_id
+            WHERE v.chart_id = ${id}
+            ORDER BY v.created_at ASC
+          `,
+          sql`
+            SELECT pr.id, pr.requested_by, ru.username as requester_name, pr.requested_at, pr.processed, pr.processed_by, pu.username as processed_by_name, pr.processed_at, pr.approved
+            FROM PublishRequests pr
+            LEFT JOIN Users ru ON ru.id = pr.requested_by
+            LEFT JOIN Users pu ON pu.id = pr.processed_by
+            WHERE pr.chart_id = ${id}
+            ORDER BY pr.requested_at ASC
+          `,
+          sql`
+            SELECT a.chart_id, a.actor_id, u.username as actor_name, a.action, a.detail, a.created_at
+            FROM ChartAuditLog a
+            LEFT JOIN Users u ON u.id = a.actor_id
+            WHERE a.chart_id = ${id}
+            ORDER BY a.created_at ASC
+          `,
+        ]);
 
         // Build unified events array
         const evts = [];
@@ -480,6 +523,7 @@ export default async function handler(req, res) {
       }, 300); // cache for 300s (5 minutes)
 
       try { localCache.set(cacheKey, events, 30); } catch { /* best-effort: ignore */ }
+      res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
       return res.status(200).json({ data: events });
     } catch (error) {
       console.error('charts:history error', error);
@@ -575,18 +619,17 @@ export default async function handler(req, res) {
 
       // Invalidate cache for charts list, detail and history（含 history，确保审计后不被旧缓存污染）
       try {
-        await invalidateChartCaches(id);
+        await Promise.allSettled([
+          invalidateChartCaches(id),
+          invalidateScoreCaches({ chartId: id, includeRecent: true, includeAllUsers: true }),
+          cache.invalidatePattern(`users:detail:${chart.uploader_id}:*`),
+          cache.invalidatePattern(`users:get:${chart.uploader_id}:*`),
+        ]);
+        try { localCache.delPrefix(`users:`); } catch { /* best-effort */ }
       } catch (cacheError) {
         console.error('Cache invalidation error:', cacheError);
         // Continue even if cache invalidation fails
       }
-
-      // 用户主页内嵌该用户的谱面列表，删除后同步失效
-      try {
-        const cache = (await import('../_utils/cache.js')).default;
-        await cache.invalidatePattern(`users:detail:${chart.uploader_id}:*`);
-        await cache.invalidatePattern(`users:get:${chart.uploader_id}:*`);
-      } catch { /* best-effort */ }
 
       return res.status(200).json({ message: 'Chart hidden (soft delete)', status: 'hidden' });
     } catch (error) {
@@ -675,18 +718,17 @@ export default async function handler(req, res) {
 
       // Invalidate cache for charts list and detail
       try {
-        await invalidateChartCaches(chartId);
+        await Promise.allSettled([
+          invalidateChartCaches(chartId),
+          invalidateScoreCaches({ chartId, includeRecent: true, includeAllUsers: true }),
+          cache.invalidatePattern(`users:detail:${chart.uploader_id}:*`),
+          cache.invalidatePattern(`users:get:${chart.uploader_id}:*`),
+        ]);
+        try { localCache.delPrefix(`users:`); } catch { /* best-effort */ }
       } catch (cacheError) {
         console.error('Cache invalidation error:', cacheError);
         // Continue even if cache invalidation fails
       }
-
-      // 用户主页内嵌该用户的谱面列表，状态变更后同步失效
-      try {
-        const cache = (await import('../_utils/cache.js')).default;
-        await cache.invalidatePattern(`users:detail:${chart.uploader_id}:*`);
-        await cache.invalidatePattern(`users:get:${chart.uploader_id}:*`);
-      } catch { /* best-effort */ }
 
       return res.status(200).json({ message: 'Chart updated successfully', status: targetStatus });
     } catch (error) {

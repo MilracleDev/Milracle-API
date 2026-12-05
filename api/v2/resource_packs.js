@@ -1,9 +1,13 @@
-import { sql } from '@vercel/postgres';
+import { sql } from '../_utils/db.js';
 import { DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { r2, R2_BUCKET_NAME, R2_PUBLIC_DOMAIN, putObject, rewritePublicUrl, getPresignedPutUrl } from '../_utils/r2.js';
 import { verifyToken } from '../_utils/auth.js';
 import { parseMrpMeta, writeMrpPackage } from '../_utils/mrp.js';
 import redis from '../_utils/redis.js';
+import cache, { singleflight } from '../_utils/cache.js';
+import localCache from '../_utils/localCache.js';
+import logger from '../_utils/logger.js';
+import { attachTiming } from '../_utils/timing.js';
 import formidable from 'formidable';
 import fs from 'fs';
 import path from 'path';
@@ -50,6 +54,8 @@ const inlineFieldPath = (fieldName) => {
 const LIST_CACHE_TTL = 60;
 const DETAIL_CACHE_TTL = 60;
 const CACHE_NAMESPACE = 'resource_packs:*';
+const PUBLIC_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=120';
+const PACK_COLUMNS = 'id, name, description, version, author, license, other_information, create_time, update_time, file_url, status, download_count, created_at';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -92,6 +98,7 @@ function rowToItem(row) {
 
 export default async function handler(req, res) {
   if (applyCors(req, res)) return;
+  attachTiming(req, res, 'resource_packs');
   let { action } = req.query;
   if (typeof action === 'string' && action.includes('?')) action = action.split('?')[0];
 
@@ -180,38 +187,72 @@ export default async function handler(req, res) {
       const limit = Math.min(Math.max(Number.isFinite(requestedLimit) ? requestedLimit : DEFAULT_LIMIT, 1), MAX_LIMIT);
       const offset = (page - 1) * limit;
 
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
       // The visible set depends on the caller, so the viewer belongs in the key.
       const viewerKey = currentUser ? `${currentUser.id}:${currentUser.role}` : 'anon';
       const cacheKey = redis.key(`resource_packs:list:${viewerKey}:${statusQuery}:${q}:${sort}:${page}:${limit}:up:${uploaderId || ''}`);
+      const cacheControlHeader = currentUser ? 'private, no-store' : PUBLIC_CACHE_CONTROL;
 
       // Total is counted with the same filters (without pagination) so the
-      // client can build paginated views.
+      // client can build paginated views. Run count + list concurrently.
       const loadList = async () => {
-        const { rows: countRows } = await sql.query(
-          `SELECT COUNT(*) AS count FROM ResourcePacks ${whereClause}`,
-          params
-        );
-        const total = parseInt(countRows[0] && countRows[0].count, 10) || 0;
-
-        const { rows } = await sql.query(
-          `SELECT * FROM ResourcePacks ${whereClause} ${orderClause} LIMIT $${p} OFFSET $${p + 1}`,
-          [...params, limit, offset]
-        );
-        return { rows, total };
+        const [countRes, rowsRes] = await Promise.all([
+          sql.query(`SELECT COUNT(*) AS count FROM ResourcePacks ${whereClause}`, params),
+          sql.query(
+            `SELECT ${PACK_COLUMNS} FROM ResourcePacks ${whereClause} ${orderClause} LIMIT $${p} OFFSET $${p + 1}`,
+            [...params, limit, offset]
+          ),
+        ]);
+        const total = parseInt(countRes.rows[0] && countRes.rows[0].count, 10) || 0;
+        return { items: rowsRes.rows.map(rowToItem), total };
       };
 
-      let result = localCache.get(cacheKey) || (await cache.get(cacheKey));
-      if (!result) {
-        result = await loadList();
-        await cache.set(cacheKey, result, LIST_CACHE_TTL);
-        localCache.set(cacheKey, result, Math.min(LIST_CACHE_TTL, 30));
+      const localHit = localCache.get(cacheKey);
+      if (localHit) {
+        logger.info(`[timing:phase] resource_packs local_cache_get ${cacheKey} hit`);
+        res.setHeader('Cache-Control', cacheControlHeader);
+        return res.status(200).json({ data: localHit });
       }
 
+      const cacheGetStart = Date.now();
+      const cached = await cache.get(cacheKey);
+      const cacheGetMs = Date.now() - cacheGetStart;
+      const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
+
+      if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
+        const stale = localCache.get(cacheKey, true);
+        if (stale) {
+          singleflight(`refresh:${cacheKey}`, async () => {
+            try {
+              const fresh = await loadList();
+              await cache.set(cacheKey, fresh, LIST_CACHE_TTL);
+              try { localCache.set(cacheKey, fresh, Math.min(LIST_CACHE_TTL, 30)); } catch { /* best-effort */ }
+            } catch { /* ignore */ }
+          });
+          res.setHeader('Cache-Control', cacheControlHeader);
+          return res.status(200).json({ data: stale });
+        }
+      }
+
+      let result = cached;
+      if (result) {
+        // Backward compatibility if an older cached shape `{ rows, total }` exists in Redis
+        if (!result.items && Array.isArray(result.rows)) {
+          result = { items: result.rows.map(rowToItem), total: result.total };
+        }
+        try { localCache.set(cacheKey, result, Math.min(LIST_CACHE_TTL, 30)); } catch { /* best-effort */ }
+      } else {
+        result = await singleflight(cacheKey, async () => {
+          const fresh = await loadList();
+          await cache.set(cacheKey, fresh, LIST_CACHE_TTL);
+          return fresh;
+        });
+        try { localCache.set(cacheKey, result, Math.min(LIST_CACHE_TTL, 30)); } catch { /* best-effort */ }
+      }
+
+      res.setHeader('Cache-Control', cacheControlHeader);
       return res.status(200).json({
         data: {
-          items: result.rows.map(rowToItem),
+          items: result.items,
           total: result.total,
         },
       });
@@ -226,16 +267,23 @@ export default async function handler(req, res) {
     if (!id) return res.status(400).json({ error: 'Resource pack ID is required' });
 
     try {
-      const cache = (await import('../_utils/cache.js')).default;
       const cacheKey = redis.key(`resource_packs:detail:${id}`);
 
       // Only approved packs are cached: visibility of the others depends on the caller.
+      const localHit = localCache.get(cacheKey);
+      if (localHit && localHit.status === 'approved') {
+        res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
+        return res.status(200).json({ data: rowToItem(localHit) });
+      }
+
       const cached = await cache.get(cacheKey);
       if (cached && cached.status === 'approved') {
+        try { localCache.set(cacheKey, cached, Math.min(DETAIL_CACHE_TTL, 30)); } catch { /* best-effort */ }
+        res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
         return res.status(200).json({ data: rowToItem(cached) });
       }
 
-      const { rows } = await sql`SELECT * FROM ResourcePacks WHERE id = ${id}`;
+      const { rows } = await sql`SELECT id, name, description, version, author, license, other_information, create_time, update_time, file_url, uploader_id, status, download_count, created_at FROM ResourcePacks WHERE id = ${id}`;
       if (rows.length === 0) return res.status(404).json({ error: 'Resource pack not found' });
 
       const pack = rows[0];
@@ -251,8 +299,11 @@ export default async function handler(req, res) {
         if (!currentUser || (!isPrivileged && currentUser.id !== pack.uploader_id)) {
           return res.status(404).json({ error: 'Resource pack not found' });
         }
+        res.setHeader('Cache-Control', 'private, no-store');
       } else {
         await cache.set(cacheKey, pack, DETAIL_CACHE_TTL);
+        try { localCache.set(cacheKey, pack, Math.min(DETAIL_CACHE_TTL, 30)); } catch { /* best-effort */ }
+        res.setHeader('Cache-Control', PUBLIC_CACHE_CONTROL);
       }
 
       return res.status(200).json({ data: rowToItem(pack) });
@@ -287,8 +338,9 @@ export default async function handler(req, res) {
       await sql`UPDATE ResourcePacks SET download_count = download_count + 1 WHERE id = ${id}`;
 
       // Drop the cached detail so the new download count is reflected.
-      const cache = (await import('../_utils/cache.js')).default;
-      await cache.del(redis.key(`resource_packs:detail:${id}`));
+      const detailKey = redis.key(`resource_packs:detail:${id}`);
+      await cache.del(detailKey);
+      try { localCache.del(detailKey); } catch { /* best-effort */ }
 
       return res.redirect(rewritePublicUrl(pack.file_url));
     } catch (error) {

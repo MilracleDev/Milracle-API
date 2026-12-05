@@ -1083,20 +1083,37 @@
         "x-actions": [
           {
             "action": "recent",
-            "summary": "最近成绩",
+            "summary": "最近成绩（分页）",
             "auth": "public",
-            "params": [],
+            "params": [
+              {
+                "name": "page",
+                "description": "页码（默认 1）"
+              },
+              {
+                "name": "limit",
+                "description": "每页条数（默认 50，≤100）"
+              }
+            ],
             "success": "{ data }",
             "notes": null
           },
           {
             "action": "leaderboard",
-            "summary": "谱面排行榜",
+            "summary": "谱面排行榜（分页）",
             "auth": "public",
             "params": [
               {
                 "name": "chartId",
                 "description": "谱面 ID"
+              },
+              {
+                "name": "page",
+                "description": "页码（默认 1）"
+              },
+              {
+                "name": "limit",
+                "description": "每页条数（默认 100，≤200）"
               }
             ],
             "success": "{ data }",
@@ -1104,12 +1121,20 @@
           },
           {
             "action": "user",
-            "summary": "某用户的成绩列表",
+            "summary": "某用户的成绩列表（分页）",
             "auth": "public",
             "params": [
               {
                 "name": "user_id",
                 "description": "用户 ID"
+              },
+              {
+                "name": "page",
+                "description": "页码（默认 1）"
+              },
+              {
+                "name": "limit",
+                "description": "每页条数（默认 50，≤200）"
               }
             ],
             "success": "{ data }",

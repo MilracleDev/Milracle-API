@@ -175,7 +175,10 @@ function createMemoryRedis() {
     const queue = [];
     const api = {
       // 直接透传已知命令
+      set: (key, value, ...args) => { queue.push(() => set(key, value, ...args)); return api; },
       del: (...keys) => { queue.push(() => del(...keys)); return api; },
+      zadd: (key, score, member) => { queue.push(() => zadd(key, score, member)); return api; },
+      zcard: (key) => { queue.push(() => zcard(key)); return api; },
       zrem: (key, ...members) => { queue.push(() => zrem(key, ...members)); return api; },
       exec: async () => {
         const out = [];
@@ -242,8 +245,8 @@ if (redisUrl && redisUrl !== 'database_provisioning_in_progress') {
     const redisOptions = {
       // enable offline queue to avoid "Stream isn't writeable" when issuing commands before ready
       enableOfflineQueue: true,
-      maxRetriesPerRequest: isDev ? 5 : 1,
-      connectTimeout: process.env.REDIS_CONNECT_TIMEOUT ? parseInt(process.env.REDIS_CONNECT_TIMEOUT, 10) : (isDev ? 10000 : 5000),
+      maxRetriesPerRequest: isDev ? 2 : 1,
+      connectTimeout: process.env.REDIS_CONNECT_TIMEOUT ? parseInt(process.env.REDIS_CONNECT_TIMEOUT, 10) : (isDev ? 5000 : 3000),
       // slightly more conservative backoff in production to avoid reconnect storms
       retryStrategy: (times) => Math.min(times * (isDev ? 200 : 100), 5000),
       // keep socket alive to avoid frequent TCP reconnects
@@ -327,54 +330,59 @@ if (redisUrl && redisUrl !== 'database_provisioning_in_progress') {
         }
         applyHelpers(redis);
 
-        // Try to enable keyspace notifications for expired events and subscribe to them
-        (async () => {
-          try {
-            await redis.config('SET', 'notify-keyspace-events', 'Ex');
-            const sub = redis.duplicate();
-            await sub.psubscribe('__keyevent@*__:expired');
-            sub.on('pmessage', async (pattern, channel, message) => {
-              try {
-                const key = message;
-                const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
-                const keyWithoutPrefix = keyPrefix && key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key;
+        // Keyspace notifications open a second Redis connection (`duplicate()`) and send
+        // `CONFIG SET` on every cold start, which causes ECONNRESET / connection pressure
+        // on managed Redis in serverless environments. Only enable when explicitly opted in.
+        if (process.env.REDIS_ENABLE_KEYSPACE_CLEANUP === 'true') {
+          (async () => {
+            try {
+              await redis.config('SET', 'notify-keyspace-events', 'Ex');
+              const sub = redis.duplicate();
+              await sub.psubscribe('__keyevent@*__:expired');
+              sub.on('pmessage', async (pattern, channel, message) => {
+                try {
+                  const key = message;
+                  const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+                  const keyWithoutPrefix = keyPrefix && key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key;
 
-                if (keyWithoutPrefix.startsWith('verify:')) {
-                  const email = keyWithoutPrefix.split(':')[1];
-                  try {
-                    await import('@vercel/postgres').then(m => m.sql`DELETE FROM VerificationCodes WHERE email = ${email}`);
-                    console.info('Deleted VerificationCodes for expired key', email);
-                  } catch (e) {
-                    console.warn('Failed to delete VerificationCodes row for expired verify key', email, e && e.message ? e.message : e);
+                  if (keyWithoutPrefix.startsWith('verify:')) {
+                    const email = keyWithoutPrefix.split(':')[1];
+                    try {
+                      await import('@vercel/postgres').then(m => m.sql`DELETE FROM VerificationCodes WHERE email = ${email}`);
+                      console.info('Deleted VerificationCodes for expired key', email);
+                    } catch (e) {
+                      console.warn('Failed to delete VerificationCodes row for expired verify key', email, e && e.message ? e.message : e);
+                    }
+                  } else if (keyWithoutPrefix.startsWith('pwreset:')) {
+                    const email = keyWithoutPrefix.split(':')[1];
+                    try {
+                      await import('@vercel/postgres').then(m => m.sql`DELETE FROM PasswordResetCodes WHERE email = ${email}`);
+                      console.info('Deleted PasswordResetCodes for expired key', email);
+                    } catch (e) {
+                      console.warn('Failed to delete PasswordResetCodes row for expired pwreset key', email, e && e.message ? e.message : e);
+                    }
                   }
-                } else if (keyWithoutPrefix.startsWith('pwreset:')) {
-                  const email = keyWithoutPrefix.split(':')[1];
-                  try {
-                    await import('@vercel/postgres').then(m => m.sql`DELETE FROM PasswordResetCodes WHERE email = ${email}`);
-                    console.info('Deleted PasswordResetCodes for expired key', email);
-                  } catch (e) {
-                    console.warn('Failed to delete PasswordResetCodes row for expired pwreset key', email, e && e.message ? e.message : e);
-                  }
+                } catch (e) {
+                  console.warn('Error handling expired key event', e && e.message ? e.message : e);
                 }
-              } catch (e) {
-                console.warn('Error handling expired key event', e && e.message ? e.message : e);
-              }
-            });
-          } catch (e) {
-            console.warn('Could not enable or subscribe to keyspace notifications for expired events. Falling back to periodic cleanup. Error:', e && e.message ? e.message : e);
+              });
+            } catch (e) {
+              console.warn('Could not enable or subscribe to keyspace notifications for expired events. Falling back to periodic cleanup. Error:', e && e.message ? e.message : e);
 
-            // Periodic cleanup: run every 5 minutes to remove expired DB rows
-            setInterval(async () => {
-              try {
-                await import('@vercel/postgres').then(m => m.sql`DELETE FROM VerificationCodes WHERE expires_at <= NOW()`);
-                await import('@vercel/postgres').then(m => m.sql`DELETE FROM PasswordResetCodes WHERE expires_at <= NOW()`);
-                console.info('Periodic cleanup executed for expired verification/reset codes');
-              } catch (err) {
-                console.warn('Periodic cleanup failed', err && err.message ? err.message : err);
-              }
-            }, 5 * 60 * 1000);
-          }
-        })();
+              // Periodic cleanup: run every 5 minutes to remove expired DB rows
+              const cleanupTimer = setInterval(async () => {
+                try {
+                  await import('@vercel/postgres').then(m => m.sql`DELETE FROM VerificationCodes WHERE expires_at <= NOW()`);
+                  await import('@vercel/postgres').then(m => m.sql`DELETE FROM PasswordResetCodes WHERE expires_at <= NOW()`);
+                  console.info('Periodic cleanup executed for expired verification/reset codes');
+                } catch (err) {
+                  console.warn('Periodic cleanup failed', err && err.message ? err.message : err);
+                }
+              }, 5 * 60 * 1000);
+              if (cleanupTimer && typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+            }
+          })();
+        }
 
       } catch (e) {
         console.warn('Redis ping failed at startup, switching to in-memory fallback:', e && e.message ? e.message : e);

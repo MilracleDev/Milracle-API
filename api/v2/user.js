@@ -1,17 +1,20 @@
 /* eslint-env node */
-import { sql } from '@vercel/postgres';
+import { sql } from '../_utils/db.js';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { JWT_SECRET } from '../_utils/config.js';
 import { verifyToken } from '../_utils/auth.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import redis from '../_utils/redis.js';
+import cache, { singleflight } from '../_utils/cache.js';
+import localCache from '../_utils/localCache.js';
 import logger from '../_utils/logger.js';
 
 // Handle all user-related endpoints: /api/v2/user?action=update|change-password|detail|follow|list
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
-import { sendEmailChangeEmail, isEmailConfigured } from '../_utils/email.js';
+
+const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -96,8 +99,8 @@ export default async function handler(req, res) {
   if (action === 'list') {
     if (req.method !== 'GET') return res.status(405).end();
     // 支持分页、排序和筛选参数
-    const page = parseInt(req.query.page, 10) || 1;
-    const limit = Math.min(parseInt(req.query.limit, 10) || 20, 200);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
     const sort = req.query.sort === 'username' ? 'username' : (req.query.sort === 'role' ? 'role' : 'created_at');
     const order = (req.query.order || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
@@ -120,10 +123,67 @@ export default async function handler(req, res) {
     const listFields = viewerIsAdmin
       ? 'u.id, u.username, u.email, u.avatar_url, u.bio, u.role, u.status, u.created_at'
       : 'u.id, u.username, u.avatar_url, u.bio, u.created_at';
+    const cacheControlHeader = currentUserId ? 'private, no-store' : PUBLIC_CACHE_CONTROL;
+
+    const loadUsersList = async () => {
+      let whereClause = 'WHERE 1=1';
+      const baseParams = [];
+      let idx = 1;
+      if (roleFilter) { whereClause += ` AND role = $${idx}`; baseParams.push(roleFilter); idx++; }
+      if (statusFilter) { whereClause += ` AND status = $${idx}`; baseParams.push(statusFilter); idx++; }
+      if (q) {
+        whereClause += viewerIsAdmin
+          ? ` AND (username ILIKE $${idx} OR email ILIKE $${idx})`
+          : ` AND username ILIKE $${idx}`;
+        baseParams.push('%' + q + '%'); idx++;
+      }
+
+      const queryParams = [...baseParams, limit, offset];
+      const limitIdx = idx;
+      const offsetIdx = idx + 1;
+      let isFollowingSelect = 'FALSE AS is_following';
+      if (currentUserId) {
+        queryParams.push(currentUserId);
+        const viewerIdx = idx + 2;
+        isFollowingSelect = `EXISTS (SELECT 1 FROM Follows f WHERE f.follower_id = $${viewerIdx} AND f.following_id = u.id) AS is_following`;
+      }
+
+      const query = `
+        SELECT ${listFields},
+          COALESCE(followers.count, 0)::int AS followers_count,
+          COALESCE(following.count, 0)::int AS following_count,
+          ${isFollowingSelect}
+        FROM Users u
+        LEFT JOIN (
+          SELECT following_id, COUNT(*) as count
+          FROM Follows
+          GROUP BY following_id
+        ) followers ON followers.following_id = u.id
+        LEFT JOIN (
+          SELECT follower_id, COUNT(*) as count
+          FROM Follows
+          GROUP BY follower_id
+        ) following ON following.follower_id = u.id
+        ${whereClause}
+        ORDER BY ${sort} ${order}
+        LIMIT $${limitIdx} OFFSET $${offsetIdx}
+      `;
+
+      const [totalRes, usersRes] = await Promise.all([
+        sql.query(`SELECT COUNT(*) as count FROM Users ${whereClause}`, baseParams),
+        sql.query(query, queryParams),
+      ]);
+
+      const total = parseInt(totalRes.rows[0]?.count, 10) || 0;
+      const rows = usersRes.rows || [];
+      rows.forEach((r) => {
+        r.is_following = !!r.is_following;
+        rewriteUrlsInObject(r);
+      });
+      return { data: rows, page, limit, total };
+    };
 
     try {
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
       const cacheKey = redis.key(`users:list:page:${page}:limit:${limit}:sort:${sort}:order:${order}:role:${roleFilter||''}:status:${statusFilter||''}:q:${q||''}:viewer:${currentUserId||'anon'}`);
 
       // Fast local cache path
@@ -133,6 +193,7 @@ export default async function handler(req, res) {
         const localMs = Date.now() - localStart;
         if (localHit) {
           logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(localHit);
         }
         logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
@@ -147,135 +208,38 @@ export default async function handler(req, res) {
       logger.info(`[timing:phase] user cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
 
       const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
+      if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
         const stale = localCache.get(cacheKey, true);
         if (stale) {
-          // background refresh
-          (async () => {
+          singleflight(`refresh:${cacheKey}`, async () => {
             try {
-              let whereClause = 'WHERE 1=1';
-              const params = [];
-              let idx = 1;
-              if (roleFilter) { whereClause += ` AND role = $${idx}`; params.push(roleFilter); idx++; }
-              if (statusFilter) { whereClause += ` AND status = $${idx}`; params.push(statusFilter); idx++; }
-              if (q) {
-                whereClause += viewerIsAdmin
-                  ? ` AND (username ILIKE $${idx} OR email ILIKE $${idx})`
-                  : ` AND username ILIKE $${idx}`;
-                params.push('%' + q + '%'); idx++;
-              }
-
-              const totalRes = await sql.query(`SELECT COUNT(*) as count FROM Users ${whereClause}`, params);
-              const total = parseInt(totalRes.rows[0].count, 10) || 0;
-
-              const query = `
-                SELECT ${listFields},
-                  COALESCE(followers.count, 0)::int AS followers_count,
-                  COALESCE(following.count, 0)::int AS following_count
-                FROM Users u
-                LEFT JOIN (
-                  SELECT following_id, COUNT(*) as count
-                  FROM Follows
-                  GROUP BY following_id
-                ) followers ON followers.following_id = u.id
-                LEFT JOIN (
-                  SELECT follower_id, COUNT(*) as count
-                  FROM Follows
-                  GROUP BY follower_id
-                ) following ON following.follower_id = u.id
-                ${whereClause}
-                ORDER BY ${sort} ${order}
-                LIMIT $${idx} OFFSET $${idx + 1}
-              `;
-
-              params.push(limit); params.push(offset);
-              const usersRes = await sql.query(query, params);
-              const rows = usersRes.rows || [];
-
-              if (currentUserId && rows.length > 0) {
-                const ids = rows.map(r => r.id);
-                const eRes = await sql.query(`SELECT following_id FROM Follows WHERE follower_id = $1 AND following_id = ANY($2::int[])`, [currentUserId, ids]);
-                const followedSet = new Set(eRes.rows.map(r => r.following_id));
-                rows.forEach(r => { r.is_following = followedSet.has(r.id); });
-              } else {
-                rows.forEach(r => { r.is_following = false; });
-              }
-
-              rows.forEach(rewriteUrlsInObject);
-              const fresh = { data: rows, page, limit, total };
+              const fresh = await loadUsersList();
               await cache.set(cacheKey, fresh, 60);
-              try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort: ignore */ }
+              try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort */ }
               logger.info('user: background refreshed users list', cacheKey);
-            } catch {
-              /* ignore */
-            }
-          })();
+            } catch { /* ignore */ }
+          });
 
           logger.log('user: serving stale local list due to slow redis', cacheKey);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(stale);
         }
       }
 
-      if (cached) {
+      if (cached !== null) {
         try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
+        res.setHeader('Cache-Control', cacheControlHeader);
         return res.status(200).json(cached);
       }
 
-      // Cache miss — fetch from DB and populate caches
-      const result = await cache.fetchOrSet(cacheKey, async () => {
-        let whereClause = 'WHERE 1=1';
-        const params = [];
-        let idx = 1;
-        if (roleFilter) { whereClause += ` AND role = $${idx}`; params.push(roleFilter); idx++; }
-        if (statusFilter) { whereClause += ` AND status = $${idx}`; params.push(statusFilter); idx++; }
-        if (q) {
-          whereClause += viewerIsAdmin
-            ? ` AND (username ILIKE $${idx} OR email ILIKE $${idx})`
-            : ` AND username ILIKE $${idx}`;
-          params.push('%' + q + '%'); idx++;
-        }
-
-        const totalRes = await sql.query(`SELECT COUNT(*) as count FROM Users ${whereClause}`, params);
-        const total = parseInt(totalRes.rows[0].count, 10) || 0;
-
-        const query = `
-          SELECT ${listFields},
-            COALESCE(followers.count, 0)::int AS followers_count,
-            COALESCE(following.count, 0)::int AS following_count
-          FROM Users u
-          LEFT JOIN (
-            SELECT following_id, COUNT(*) as count
-            FROM Follows
-            GROUP BY following_id
-          ) followers ON followers.following_id = u.id
-          LEFT JOIN (
-            SELECT follower_id, COUNT(*) as count
-            FROM Follows
-            GROUP BY follower_id
-          ) following ON following.follower_id = u.id
-          ${whereClause}
-          ORDER BY ${sort} ${order}
-          LIMIT $${idx} OFFSET $${idx + 1}
-        `;
-
-        params.push(limit); params.push(offset);
-        const usersRes = await sql.query(query, params);
-        const rows = usersRes.rows || [];
-
-        if (currentUserId && rows.length > 0) {
-          const ids = rows.map(r => r.id);
-          const eRes = await sql.query(`SELECT following_id FROM Follows WHERE follower_id = $1 AND following_id = ANY($2::int[])`, [currentUserId, ids]);
-          const followedSet = new Set(eRes.rows.map(r => r.following_id));
-          rows.forEach(r => { r.is_following = followedSet.has(r.id); });
-        } else {
-          rows.forEach(r => { r.is_following = false; });
-        }
-
-        rows.forEach(rewriteUrlsInObject);
-        return { data: rows, page, limit, total };
-      }, 60);
+      const result = await singleflight(cacheKey, async () => {
+        const fresh = await loadUsersList();
+        await cache.set(cacheKey, fresh, 60);
+        return fresh;
+      });
 
       try { localCache.set(cacheKey, result, 30); } catch { /* best-effort: ignore */ }
+      res.setHeader('Cache-Control', cacheControlHeader);
       return res.status(200).json(result);
     } catch (error) {
       console.error(error);
@@ -365,8 +329,11 @@ export default async function handler(req, res) {
       }
 
       let sendInfo = null;
+      let emailConfigured = false;
       try {
-        if (!isEmailConfigured()) {
+        const { sendEmailChangeEmail, isEmailConfigured } = await import('../_utils/email.js');
+        emailConfigured = isEmailConfigured();
+        if (!emailConfigured) {
           console.warn('Email not configured; skipping sending email change code.');
           sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
         } else {
@@ -382,7 +349,7 @@ export default async function handler(req, res) {
         resp.code = code;
         if (sendInfo && sendInfo.messageId) resp.messageId = sendInfo.messageId;
       }
-      if (!isEmailConfigured()) {
+      if (!emailConfigured) {
         resp.warning = 'SMTP not configured, email sending was skipped.';
       }
       return res.status(200).json(resp);
@@ -707,10 +674,37 @@ export default async function handler(req, res) {
 
       // 公开视角只展示已上架谱面；本人/特权角色可见全部状态
       const isSelfOrPrivileged = !!(currentUserId && (currentUserId === Number(id) || viewerPrivileged));
-
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
+      const cacheControlHeader = currentUserId ? 'private, no-store' : PUBLIC_CACHE_CONTROL;
       const cacheKey = redis.key(`users:detail:${id}:viewer:${currentUserId||'anon'}`);
+
+      const loadUserDetail = async () => {
+        // Run user profile + uploaded charts queries concurrently instead of sequentially.
+        const [userResult, chartsResult] = await Promise.all([
+          sql.query(
+            `SELECT id, username, avatar_url, bio, created_at, milkloud_id,
+               (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+               (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
+               EXISTS (
+                 SELECT 1 FROM Follows f WHERE f.follower_id = $2 AND f.following_id = Users.id
+               ) AS is_following
+             FROM Users
+             WHERE id = $1`,
+            [id, currentUserId]
+          ),
+          sql.query(
+            `SELECT * FROM Charts WHERE uploader_id = $1${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100`,
+            [id]
+          ),
+        ]);
+
+        if (userResult.rows.length === 0) return null;
+
+        const user = userResult.rows[0];
+        user.is_following = !!user.is_following;
+        rewriteUrlsInObject(user);
+        chartsResult.rows.forEach(rewriteUrlsInObject);
+        return normalizeUserDetailPayload({ data: { ...user, charts: chartsResult.rows } });
+      };
 
       // Fast local cache
       try {
@@ -718,93 +712,57 @@ export default async function handler(req, res) {
         const localHit = localCache.get(cacheKey);
         const localMs = Date.now() - localStart;
         if (localHit) {
-          console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
+          logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(normalizeUserDetailPayload(localHit));
         }
-        console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
+        logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
       } catch (e) { console.warn('user: local cache check failed', e && e.message ? e.message : e); }
 
       const cacheGetStart = Date.now();
       const cached = await cache.get(cacheKey);
       const cacheGetMs = Date.now() - cacheGetStart;
-      console.info(`[timing:phase] user cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
+      logger.info(`[timing:phase] user cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
 
       const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
+      if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
         const stale = localCache.get(cacheKey, true);
         if (stale) {
-          (async () => {
+          singleflight(`refresh:${cacheKey}`, async () => {
             try {
-              const userResult = await sql`
-                SELECT id, username, avatar_url, bio, created_at, milkloud_id,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
-                  EXISTS (
-                    SELECT 1 FROM Follows f WHERE f.follower_id = ${currentUserId} AND f.following_id = Users.id
-                  ) AS is_following
-                FROM Users
-                WHERE id = ${id}
-              `;
-              if (userResult.rows.length) {
-                const user = userResult.rows[0];
-                user.is_following = !!user.is_following;
-                // 注意：@vercel/postgres 的 sql 模板标签会把每个 ${} 都当成绑定参数，
-                // 不支持拼接 SQL 片段（会把片段变成 $2，导致 `uploader_id = $1$2` 语法错误）。
-                // 条件片段必须用 sql.query 显式传参拼接。
-                const chartsResult = await sql.query(
-                  `SELECT * FROM Charts WHERE uploader_id = $1${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100`,
-                  [id]
-                );
-                rewriteUrlsInObject(user);
-                chartsResult.rows.forEach(rewriteUrlsInObject);
-                const fresh = { data: { ...user, charts: chartsResult.rows } };
+              const fresh = await loadUserDetail();
+              if (fresh) {
                 await cache.set(cacheKey, fresh, 60);
-                try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort: ignore */ }
-                console.info('user: background refreshed user detail', cacheKey);
+                try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort */ }
+                logger.info('user: background refreshed user detail', cacheKey);
               }
             } catch { /* ignore */ }
-          })();
+          });
 
-          console.log('user: serving stale local detail due to slow redis', cacheKey);
+          logger.log('user: serving stale local detail due to slow redis', cacheKey);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(normalizeUserDetailPayload(stale));
         }
       }
 
-      const payload = await cache.fetchOrSet(cacheKey, async () => {
-        // is_following 合并进主查询（EXISTS 子查询），省掉一次独立往返；
-        // currentUserId 为 null 时 EXISTS 自然为 false，与原先行为一致。
-        const userResult = await sql`
-          SELECT id, username, avatar_url, bio, created_at, milkloud_id,
-            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
-            EXISTS (
-              SELECT 1 FROM Follows f WHERE f.follower_id = ${currentUserId} AND f.following_id = Users.id
-            ) AS is_following
-          FROM Users
-          WHERE id = ${id}
-        `;
+      if (cached !== null) {
+        normalizeUserDetailPayload(cached);
+        try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
+        res.setHeader('Cache-Control', cacheControlHeader);
+        return res.status(200).json(cached);
+      }
 
-        if (userResult.rows.length === 0) return null;
-
-        const user = userResult.rows[0];
-        user.is_following = !!user.is_following;
-
-        // 同上：条件片段走 sql.query，避免模板标签把片段参数化造成语法错误。
-        const chartsResult = await sql.query(
-          `SELECT * FROM Charts WHERE uploader_id = $1${isSelfOrPrivileged ? '' : " AND status = 'approved'"} ORDER BY created_at DESC LIMIT 100`,
-          [id]
-        );
-
-        // Rewrite URLs
-        rewriteUrlsInObject(user);
-        chartsResult.rows.forEach(rewriteUrlsInObject);
-
-        return { data: { ...user, charts: chartsResult.rows } };
+      const payload = await singleflight(cacheKey, async () => {
+        const fresh = await loadUserDetail();
+        if (fresh) {
+          await cache.set(cacheKey, fresh, 60);
+        }
+        return fresh;
       });
 
       if (!payload) return res.status(404).json({ error: 'User not found' });
-      normalizeUserDetailPayload(payload);
       try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
+      res.setHeader('Cache-Control', cacheControlHeader);
       return res.status(200).json(payload);
     } catch (error) {
       console.error('user: detail error:', error);
@@ -833,87 +791,80 @@ export default async function handler(req, res) {
       const getFields = isSelfOrAdmin
         ? 'id, username, email, avatar_url, bio, role, status, milkloud_id, created_at, username_updated_at, github_id, github_username'
         : 'id, username, avatar_url, bio, created_at';
-
-      const cache = (await import('../_utils/cache.js')).default;
-      const localCache = (await import('../_utils/localCache.js')).default;
+      const cacheControlHeader = currentUserId ? 'private, no-store' : PUBLIC_CACHE_CONTROL;
       const cacheKey = redis.key(`users:get:${id}:viewer:${currentUserId||'anon'}`);
+
+      const loadUserGet = async () => {
+        const { rows } = await sql.query(`
+          SELECT ${getFields},
+            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
+            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count,
+            EXISTS (SELECT 1 FROM Follows f WHERE f.follower_id = $2 AND f.following_id = Users.id) AS is_following
+          FROM Users
+          WHERE id = $1
+        `, [Number(id), currentUserId]);
+
+        if (rows.length === 0) return null;
+        const user = rows[0];
+        user.is_following = !!user.is_following;
+        rewriteUrlsInObject(user);
+        return { data: user };
+      };
 
       try {
         const localStart = Date.now();
         const localHit = localCache.get(cacheKey);
         const localMs = Date.now() - localStart;
         if (localHit) {
-          console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
+          logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms hit`);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(localHit);
         }
-        console.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
+        logger.info(`[timing:phase] user local_cache_get ${cacheKey} ${localMs}ms miss`);
       } catch (e) { console.warn('user: local cache check failed', e && e.message ? e.message : e); }
 
       const cacheGetStart = Date.now();
       const cached = await cache.get(cacheKey);
       const cacheGetMs = Date.now() - cacheGetStart;
-      console.info(`[timing:phase] user cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
+      logger.info(`[timing:phase] user cache_get ${cacheKey} ${cacheGetMs}ms ${cached ? 'hit' : 'miss'}`);
 
       const STALE_THRESHOLD_MS = process.env.LOCAL_CACHE_STALE_THRESHOLD_MS ? parseInt(process.env.LOCAL_CACHE_STALE_THRESHOLD_MS, 10) : 200;
-      if (cacheGetMs > STALE_THRESHOLD_MS) {
+      if (cached === null && cacheGetMs > STALE_THRESHOLD_MS) {
         const stale = localCache.get(cacheKey, true);
         if (stale) {
-          (async () => {
+          singleflight(`refresh:${cacheKey}`, async () => {
             try {
-              const { rows } = await sql.query(`
-                SELECT ${getFields},
-                  (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-                  (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
-                FROM Users
-                WHERE id = $1
-              `, [Number(id)]);
-
-              if (rows && rows.length) {
-                const user = rows[0];
-                if (currentUserId) {
-                  const { rows: existsRows } = await sql`SELECT 1 FROM Follows WHERE follower_id = ${currentUserId} AND following_id = ${id} LIMIT 1`;
-                  user.is_following = existsRows.length > 0;
-                } else {
-                  user.is_following = false;
-                }
-                rewriteUrlsInObject(user);
-                const fresh = { data: user };
+              const fresh = await loadUserGet();
+              if (fresh) {
                 await cache.set(cacheKey, fresh, 60);
-                try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort: ignore */ }
-                console.info('user: background refreshed user get', cacheKey);
+                try { localCache.set(cacheKey, fresh, 30); } catch { /* best-effort */ }
+                logger.info('user: background refreshed user get', cacheKey);
               }
             } catch { /* ignore */ }
-          })();
+          });
 
-          console.log('user: serving stale local get due to slow redis', cacheKey);
+          logger.log('user: serving stale local get due to slow redis', cacheKey);
+          res.setHeader('Cache-Control', cacheControlHeader);
           return res.status(200).json(stale);
         }
       }
 
-      const payload = await cache.fetchOrSet(cacheKey, async () => {
-        const { rows } = await sql.query(`
-          SELECT ${getFields},
-            (SELECT COUNT(*) FROM Follows f WHERE f.following_id = Users.id)::int AS followers_count,
-            (SELECT COUNT(*) FROM Follows f WHERE f.follower_id = Users.id)::int AS following_count
-          FROM Users
-          WHERE id = $1
-        `, [Number(id)]);
+      if (cached !== null) {
+        try { localCache.set(cacheKey, cached, 30); } catch { /* best-effort: ignore */ }
+        res.setHeader('Cache-Control', cacheControlHeader);
+        return res.status(200).json(cached);
+      }
 
-        if (rows.length === 0) return null;
-
-        const user = rows[0];
-        if (currentUserId) {
-          const { rows: existsRows } = await sql`SELECT 1 FROM Follows WHERE follower_id = ${currentUserId} AND following_id = ${id} LIMIT 1`;
-          user.is_following = existsRows.length > 0;
-        } else {
-          user.is_following = false;
+      const payload = await singleflight(cacheKey, async () => {
+        const fresh = await loadUserGet();
+        if (fresh) {
+          await cache.set(cacheKey, fresh, 60);
         }
-        rewriteUrlsInObject(user);
-        return { data: user };
+        return fresh;
       });
       if (!payload) return res.status(404).json({ error: 'User not found' });
-      normalizeUserDetailPayload(payload);
       try { localCache.set(cacheKey, payload, 30); } catch { /* best-effort: ignore */ }
+      res.setHeader('Cache-Control', cacheControlHeader);
       return res.status(200).json(payload);
     } catch (error) {
       console.error(error);
@@ -960,23 +911,26 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'Invalid action' });
       }
 
-      // Return updated counts and relation state to help frontend update UI
-      const { rows: followerCountRows } = await sql`SELECT COUNT(*) as count FROM Follows WHERE following_id = ${userId}`;
-      const followers_count = parseInt(followerCountRows[0].count, 10) || 0;
-      const { rows: followingCountRows } = await sql`SELECT COUNT(*) as count FROM Follows WHERE follower_id = ${userId}`;
-      const following_count = parseInt(followingCountRows[0].count, 10) || 0;
-      const { rows: isFollowingRows } = await sql`SELECT 1 FROM Follows WHERE follower_id = ${followerId} AND following_id = ${userId} LIMIT 1`;
-      const is_following = isFollowingRows.length > 0;
+      // Return updated counts and relation state in a single query
+      const { rows: statRows } = await sql`
+        SELECT
+          (SELECT COUNT(*) FROM Follows WHERE following_id = ${userId})::int AS followers_count,
+          (SELECT COUNT(*) FROM Follows WHERE follower_id = ${userId})::int AS following_count,
+          EXISTS (SELECT 1 FROM Follows WHERE follower_id = ${followerId} AND following_id = ${userId}) AS is_following
+      `;
+      const followers_count = parseInt(statRows[0]?.followers_count, 10) || 0;
+      const following_count = parseInt(statRows[0]?.following_count, 10) || 0;
+      const is_following = !!statRows[0]?.is_following;
 
       // Invalidate caches for both affected users and user lists
       try {
-        const cache = (await import('../_utils/cache.js')).default;
-        const localCache = (await import('../_utils/localCache.js')).default;
-        await cache.invalidatePattern('users:list:*');
-        await cache.invalidatePattern(`users:detail:${userId}:*`);
-        await cache.invalidatePattern(`users:get:${userId}:*`);
-        await cache.invalidatePattern(`users:detail:${followerId}:*`);
-        await cache.invalidatePattern(`users:get:${followerId}:*`);
+        await Promise.allSettled([
+          cache.invalidatePattern('users:list:*'),
+          cache.invalidatePattern(`users:detail:${userId}:*`),
+          cache.invalidatePattern(`users:get:${userId}:*`),
+          cache.invalidatePattern(`users:detail:${followerId}:*`),
+          cache.invalidatePattern(`users:get:${followerId}:*`),
+        ]);
         try { localCache.delPrefix('users:'); } catch { /* best-effort: ignore */ }
       } catch (e) { console.warn('Cache invalidate after follow/unfollow failed', e && e.message ? e.message : e); }
 
@@ -992,8 +946,8 @@ export default async function handler(req, res) {
     if (req.method !== 'GET') return res.status(405).end();
     if (!id) return res.status(400).json({ error: 'User ID required' });
 
-    const page = parseInt(req.query.page, 10) || 1;
-    const limit = Math.min(parseInt(req.query.limit, 10) || 20, 200);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
 
     // current user to determine is_following field
@@ -1007,30 +961,27 @@ export default async function handler(req, res) {
     } catch { /* ignore */ }
 
     try {
-      const totalRes = await sql`SELECT COUNT(*) as count FROM Follows WHERE following_id = ${id}`;
-      const total = parseInt(totalRes.rows[0].count, 10) || 0;
+      const [totalRes, listRes] = await Promise.all([
+        sql`SELECT COUNT(*) as count FROM Follows WHERE following_id = ${id}`,
+        sql`
+          SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
+            (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
+            (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count,
+            EXISTS (SELECT 1 FROM Follows ff WHERE ff.follower_id = ${currentUserId} AND ff.following_id = u.id) AS is_following
+          FROM Follows f
+          JOIN Users u ON u.id = f.follower_id
+          WHERE f.following_id = ${id}
+          ORDER BY f.created_at DESC
+          LIMIT ${limit} OFFSET ${offset}
+        `,
+      ]);
+      const total = parseInt(totalRes.rows[0]?.count, 10) || 0;
+      const rows = listRes.rows || [];
+      rows.forEach((r) => {
+        r.is_following = !!r.is_following;
+        rewriteUrlsInObject(r);
+      });
 
-      const { rows } = await sql`
-        SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count
-        FROM Follows f
-        JOIN Users u ON u.id = f.follower_id
-        WHERE f.following_id = ${id}
-        ORDER BY f.created_at DESC
-        LIMIT ${limit} OFFSET ${offset}
-      `;
-
-      if (currentUserId && rows.length > 0) {
-        const ids = rows.map(r => r.id);
-        const eRes = await sql.query(`SELECT following_id FROM Follows WHERE follower_id = $1 AND following_id = ANY($2::int[])`, [currentUserId, ids]);
-        const set = new Set(eRes.rows.map(r => r.following_id));
-        rows.forEach(r => { r.is_following = set.has(r.id); });
-      } else {
-        rows.forEach(r => { r.is_following = false; });
-      }
-
-      rows.forEach(rewriteUrlsInObject);
       return res.status(200).json({ data: rows, page, limit, total });
     } catch (error) {
       console.error(error);
@@ -1043,8 +994,8 @@ export default async function handler(req, res) {
     if (req.method !== 'GET') return res.status(405).end();
     if (!id) return res.status(400).json({ error: 'User ID required' });
 
-    const page = parseInt(req.query.page, 10) || 1;
-    const limit = Math.min(parseInt(req.query.limit, 10) || 20, 200);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
 
     let currentUserId = null;
@@ -1054,33 +1005,30 @@ export default async function handler(req, res) {
         const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         currentUserId = decoded && decoded.id ? decoded.id : null;
       }
-} catch { /* ignore */ }
+    } catch { /* ignore */ }
 
     try {
-      const totalRes = await sql`SELECT COUNT(*) as count FROM Follows WHERE follower_id = ${id}`;
-      const total = parseInt(totalRes.rows[0].count, 10) || 0;
+      const [totalRes, listRes] = await Promise.all([
+        sql`SELECT COUNT(*) as count FROM Follows WHERE follower_id = ${id}`,
+        sql`
+          SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
+            (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
+            (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count,
+            EXISTS (SELECT 1 FROM Follows ff WHERE ff.follower_id = ${currentUserId} AND ff.following_id = u.id) AS is_following
+          FROM Follows f
+          JOIN Users u ON u.id = f.following_id
+          WHERE f.follower_id = ${id}
+          ORDER BY f.created_at DESC
+          LIMIT ${limit} OFFSET ${offset}
+        `,
+      ]);
+      const total = parseInt(totalRes.rows[0]?.count, 10) || 0;
+      const rows = listRes.rows || [];
+      rows.forEach((r) => {
+        r.is_following = !!r.is_following;
+        rewriteUrlsInObject(r);
+      });
 
-      const { rows } = await sql`
-        SELECT u.id, u.username, u.avatar_url, u.bio, u.created_at, f.created_at as followed_at,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.following_id = u.id)::int AS followers_count,
-          (SELECT COUNT(*) FROM Follows ff WHERE ff.follower_id = u.id)::int AS following_count
-        FROM Follows f
-        JOIN Users u ON u.id = f.following_id
-        WHERE f.follower_id = ${id}
-        ORDER BY f.created_at DESC
-        LIMIT ${limit} OFFSET ${offset}
-      `;
-
-      if (currentUserId && rows.length > 0) {
-        const ids = rows.map(r => r.id);
-        const eRes = await sql.query(`SELECT following_id FROM Follows WHERE follower_id = $1 AND following_id = ANY($2::int[])`, [currentUserId, ids]);
-        const set = new Set(eRes.rows.map(r => r.following_id));
-        rows.forEach(r => { r.is_following = set.has(r.id); });
-      } else {
-        rows.forEach(r => { r.is_following = false; });
-      }
-
-      rows.forEach(rewriteUrlsInObject);
       return res.status(200).json({ data: rows, page, limit, total });
     } catch (error) {
       console.error(error);
