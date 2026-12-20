@@ -1,278 +1,135 @@
-
 import dotenv from 'dotenv';
 import path from 'path';
 import nodemailer from 'nodemailer';
 
-let transporter = null;
-
-// Load .env.local if we are in development and variables are missing
+// Load .env.local in development if SMTP vars are not yet loaded.
 if (process.env.NODE_ENV !== 'production' && !process.env.EMAIL_HOST) {
   dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 }
 
-console.log('Email Config Loaded:', {
-  host: process.env.EMAIL_HOST,
-  port: process.env.EMAIL_PORT,
-  user: process.env.EMAIL_USER
-});
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 8000;
+const DEFAULT_MAX_ATTEMPTS = 2;
+const RETRY_BACKOFF_MS = 400;
 
+export function getSmtpConfig() {
+  const host = String(process.env.EMAIL_HOST || '').trim();
+  const portRaw = String(process.env.EMAIL_PORT || '').trim();
+  const port = parseInt(portRaw, 10);
+  const user = String(process.env.EMAIL_USER || '').trim();
+  const pass = String(process.env.EMAIL_PASS || '').trim();
+  const fromName = String(process.env.EMAIL_FROM_NAME || 'Team Milracle').trim() || 'Team Milracle';
+  const secure = process.env.EMAIL_SECURE !== undefined
+    ? String(process.env.EMAIL_SECURE).trim().toLowerCase() === 'true'
+    : port === 465;
+  const debug = String(process.env.EMAIL_DEBUG || '').trim().toLowerCase() === 'true';
+  return { host, port, user, pass, fromName, secure, debug };
+}
 
-// Validate configuration early and create transporter only if configured.
-const REQUIRED_EMAIL_ENV = ['EMAIL_HOST', 'EMAIL_PORT', 'EMAIL_USER', 'EMAIL_PASS'];
-const missingEnv = REQUIRED_EMAIL_ENV.filter(k => !process.env[k]);
-if (missingEnv.length) {
-  console.warn('SMTP configuration missing env vars:', missingEnv);
-  if (process.env.NODE_ENV === 'production') {
-    // In production, we warn explicitly. We avoid silently defaulting to fake SMTP.
-    console.error('SMTP not configured in production. Email sending will fail until SMTP env vars are provided.');
-  }
-} else {
-  transporter = nodemailer.createTransport({
-    pool: true,
-    host: process.env.EMAIL_HOST,
-    port: parseInt(process.env.EMAIL_PORT, 10),
-    secure: String(process.env.EMAIL_PORT) === '465',
+export function isEmailConfigured() {
+  const cfg = getSmtpConfig();
+  return Boolean(cfg.host && Number.isFinite(cfg.port) && cfg.port > 0 && cfg.user && cfg.pass);
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`SMTP operation timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    timeout,
+  ]);
+}
+
+function createServerlessTransport(cfg, timeoutMs) {
+  // Serverless-safe: non-pooled fresh transport per send, explicitly closed in finally.
+  // Avoids stale pooled sockets frozen across Vercel invocations and unawaited startup verify().
+  return nodemailer.createTransport({
+    pool: false,
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
     auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
+      user: cfg.user,
+      pass: cfg.pass,
     },
     tls: {
       rejectUnauthorized: false,
     },
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 10000,
-    logger: true,
-    debug: true,
-    // Prevent unbounded pool growth when SMTP is slow/unresponsive.
-    maxConnections: parseInt(process.env.EMAIL_MAX_CONNECTIONS || '3', 10),
-    maxMessages: parseInt(process.env.EMAIL_MAX_MESSAGES || '100', 10),
-  });
-  // Verify connection configuration immediately so we fail-fast if credentials are wrong.
-  transporter.verify().then(() => {
-    console.info('SMTP transporter verified and ready to send messages.');
-  }).catch((err) => {
-    console.error('SMTP transporter verification failed:', err && err.message ? err.message : err);
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+    logger: cfg.debug,
+    debug: cfg.debug,
   });
 }
 
-// Small helper to bound async operations with a timeout so we don't block forever.
-function withTimeout(promise, ms = 10000) {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('Operation timed out')), ms);
-    promise.then((v) => { clearTimeout(t); resolve(v); }).catch((e) => { clearTimeout(t); reject(e); });
-  });
-}
-
-export async function sendVerificationEmail(to, code) {
-  console.log('Sending email to:', to);
-  console.log('SMTP Config:', {
-    host: process.env.EMAIL_HOST,
-    port: process.env.EMAIL_PORT,
-    secure: process.env.EMAIL_PORT == '465',
-    user: process.env.EMAIL_USER
-  });
-
-  const subject = 'Milracle - 您的注册验证码';
-  const html = buildVerificationHtml(code);
-  const text = `Milracle 注册验证码\n\n您的验证码是: ${code}\n有效期: 5 分钟。\n\n如果不是您本人操作，请忽略此邮件。`;
-
-  if (!transporter) {
+/**
+ * Sends a single email with bounded Serverless timeout budget:
+ * at most 2 attempts x 8s + 400ms backoff = 16.4s worst-case (< Vercel 30s maxDuration).
+ */
+export async function sendMailWithRetry(
+  { to, subject, text, html, label = 'email' },
+  {
+    createTransport = createServerlessTransport,
+    attemptTimeoutMs = DEFAULT_ATTEMPT_TIMEOUT_MS,
+    maxAttempts = Math.min(2, Math.max(1, parseInt(process.env.EMAIL_SEND_RETRIES || String(DEFAULT_MAX_ATTEMPTS), 10) || DEFAULT_MAX_ATTEMPTS)),
+    backoffMs = RETRY_BACKOFF_MS,
+  } = {}
+) {
+  const cfg = getSmtpConfig();
+  if (!cfg.host || !Number.isFinite(cfg.port) || cfg.port <= 0 || !cfg.user || !cfg.pass) {
     const msg = 'SMTP transporter not configured. Skipping email send.';
     console.warn(msg);
-    // In development, we helpfully return a fake info object so flows that rely
-    // on the email call don't crash. In production, also return a similar object
-    // but the logs are more severe. Up to the caller to communicate to user.
     return { ok: false, skipped: true, message: msg };
   }
 
-  try {
-    const info = await withTimeout(transporter.sendMail({
-      from: `"Team Milracle" <${process.env.EMAIL_USER}>`,
-      to,
-      subject,
-      text,
-      html,
-    }), 10000);
-    return info;
-  } catch (e) {
-    console.error('Failed to send verification email (timed/errored):', e && e.message ? e.message : e);
+  const from = `"${cfg.fromName}" <${cfg.user}>`;
+  let lastErr = null;
 
-    // Some SMTP servers (or network middleboxes) may reset pooled connections unexpectedly.
-    // As a fallback, attempt a single non-pooled transient send using a fresh transporter.
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const transport = createTransport(cfg, attemptTimeoutMs);
     try {
-      console.info('Attempting fallback non-pooled send for verification email...');
-      const tempTransport = nodemailer.createTransport({
-        pool: false,
-        host: process.env.EMAIL_HOST,
-        port: parseInt(process.env.EMAIL_PORT, 10),
-        secure: String(process.env.EMAIL_PORT) === '465',
-        auth: {
-          user: process.env.EMAIL_USER,
-          pass: process.env.EMAIL_PASS,
-        },
-        tls: { rejectUnauthorized: false },
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 8000,
-        logger: true,
-        debug: true,
-      });
-
-      const info2 = await withTimeout(tempTransport.sendMail({
-        from: `"Team Milracle" <${process.env.EMAIL_USER}>`,
-        to,
-        subject,
-        text,
-        html,
-      }), 10000);
-
-      try { if (typeof tempTransport.close === 'function') tempTransport.close(); } catch { /* best-effort: ignore on transport close */ }
-      console.info('Fallback send succeeded', info2 && (info2.messageId || info2.response));
-      return info2;
-    } catch (e2) {
-      console.error('Fallback send also failed:', e2 && e2.message ? e2.message : e2);
-      // Rethrow original error so upstream handlers see the initial cause (it may be more relevant).
-      throw e;
+      const info = await withTimeout(
+        transport.sendMail({ from, to, subject, text, html }),
+        attemptTimeoutMs
+      );
+      return info;
+    } catch (err) {
+      lastErr = err;
+      console.error(`[email:${label}] attempt ${attempt}/${maxAttempts} failed:`, err && err.message ? err.message : err);
+      if (attempt < maxAttempts && backoffMs > 0) {
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+    } finally {
+      try {
+        if (transport && typeof transport.close === 'function') transport.close();
+      } catch { /* best-effort close */ }
     }
   }
+
+  throw lastErr;
+}
+
+export async function sendVerificationEmail(to, code) {
+  const subject = 'Milracle - 您的注册验证码';
+  const html = buildVerificationHtml(code);
+  const text = `Milracle 注册验证码\n\n您的验证码是: ${code}\n有效期: 10 分钟。\n\n如果不是您本人操作，请忽略此邮件。`;
+  return sendMailWithRetry({ to, subject, text, html, label: 'verification' });
 }
 
 export async function sendResetPasswordEmail(to, code) {
   const subject = 'Milracle - 密码重置验证码';
   const html = buildResetHtml(code);
-  const text = `Milracle 密码重置验证码\n\n您的重置验证码是: ${code}\n有效期: 5 分钟。\n\n如果不是您本人操作，请忽略此邮件。`;
-
-  if (!transporter) {
-    const msg = 'SMTP transporter not configured. Skipping email send.';
-    console.warn(msg);
-    return { ok: false, skipped: true, message: msg };
-  }
-
-  try {
-    const info = await withTimeout(transporter.sendMail({
-      from: `"Team Milracle" <${process.env.EMAIL_USER}>`,
-      to,
-      subject,
-      text,
-      html,
-    }), 10000);
-    return info;
-  } catch (e) {
-    console.error('Failed to send password reset email (timed/errored):', e && e.message ? e.message : e);
-
-    // Fallback/retry logic: try multiple non-pooled transient sends with backoff.
-    console.info('Attempting retries with non-pooled transport for password reset email...');
-
-    const maxRetries = parseInt(process.env.EMAIL_SEND_RETRIES || '2', 10);
-    let lastErr = null;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        console.info(`Retry attempt ${attempt} for password reset email`);
-        const tempTransport = nodemailer.createTransport({
-          pool: false,
-          host: process.env.EMAIL_HOST,
-          port: parseInt(process.env.EMAIL_PORT, 10),
-          secure: String(process.env.EMAIL_PORT) === '465',
-          auth: {
-            user: process.env.EMAIL_USER,
-            pass: process.env.EMAIL_PASS,
-          },
-          tls: { rejectUnauthorized: false },
-          connectionTimeout: 8000,
-          greetingTimeout: 8000,
-          socketTimeout: 8000,
-          logger: true,
-          debug: true,
-        });
-
-        const info2 = await withTimeout(tempTransport.sendMail({
-          from: `"Milracle Team" <${process.env.EMAIL_USER}>`,
-          to,
-          subject,
-          text,
-          html,
-        }), 10000);
-
-        try { if (typeof tempTransport.close === 'function') tempTransport.close(); } catch { /* best-effort: ignore on transport close */ }
-        console.info('Retry send succeeded', info2 && (info2.messageId || info2.response));
-        return info2;
-      } catch (e2) {
-        lastErr = e2;
-        console.error(`Retry ${attempt} failed:`, e2 && e2.message ? e2.message : e2);
-        // exponential backoff
-        const backoffMs = 500 * Math.pow(2, attempt - 1);
-        await new Promise(r => setTimeout(r, backoffMs));
-      }
-    }
-
-    console.error('All retry attempts failed for password reset email');
-    throw lastErr;
-  }
+  const text = `Milracle 密码重置验证码\n\n您的重置验证码是: ${code}\n有效期: 10 分钟。\n\n如果不是您本人操作，请忽略此邮件。`;
+  return sendMailWithRetry({ to, subject, text, html, label: 'reset-password' });
 }
 
 export async function sendEmailChangeEmail(to, code) {
   const subject = 'Milracle - 更换邮箱验证码';
   const html = buildEmailChangeHtml(code);
-  const text = `Milracle 更换邮箱验证码\n\n您的验证码是: ${code}\n有效期: 5 分钟。\n\n如果不是您本人操作，请立即修改密码并忽略此邮件。`;
-
-  if (!transporter) {
-    const msg = 'SMTP transporter not configured. Skipping email send.';
-    console.warn(msg);
-    return { ok: false, skipped: true, message: msg };
-  }
-
-  try {
-    return await withTimeout(transporter.sendMail({
-      from: `"Team Milracle" <${process.env.EMAIL_USER}>`,
-      to,
-      subject,
-      text,
-      html,
-    }), 10000);
-  } catch (e) {
-    console.error('Failed to send email change code (timed/errored):', e && e.message ? e.message : e);
-
-    // 与其它邮件一致：失败后尝试一次非连接池发送
-    try {
-      console.info('Attempting fallback non-pooled send for email change code...');
-      const tempTransport = nodemailer.createTransport({
-        pool: false,
-        host: process.env.EMAIL_HOST,
-        port: parseInt(process.env.EMAIL_PORT, 10),
-        secure: String(process.env.EMAIL_PORT) === '465',
-        auth: {
-          user: process.env.EMAIL_USER,
-          pass: process.env.EMAIL_PASS,
-        },
-        tls: { rejectUnauthorized: false },
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 8000,
-        logger: true,
-        debug: true,
-      });
-
-      const info2 = await withTimeout(tempTransport.sendMail({
-        from: `"Team Milracle" <${process.env.EMAIL_USER}>`,
-        to,
-        subject,
-        text,
-        html,
-      }), 10000);
-
-      try { if (typeof tempTransport.close === 'function') tempTransport.close(); } catch { /* best-effort: ignore on transport close */ }
-      return info2;
-    } catch (e2) {
-      console.error('Fallback send for email change also failed:', e2 && e2.message ? e2.message : e2);
-      throw e;
-    }
-  }
-}
-
-export function isEmailConfigured() {
-  return !!(transporter);
+  const text = `Milracle 更换邮箱验证码\n\n您的验证码是: ${code}\n有效期: 10 分钟。\n\n如果不是您本人操作，请立即修改密码并忽略此邮件。`;
+  return sendMailWithRetry({ to, subject, text, html, label: 'email-change' });
 }
 
 function buildVerificationHtml(code) {
@@ -308,7 +165,7 @@ function buildVerificationHtml(code) {
           </tr>
           <tr>
             <td align="center" style="padding:12px 38px 5px;">
-              <div style="font-size:13px;color:#3b3b47;">验证码 5 分钟内有效。如非本人操作请忽略此邮件。</div>
+              <div style="font-size:13px;color:#3b3b47;">验证码 10 分钟内有效。如非本人操作请忽略此邮件。</div>
             </td>
           </tr>
           <tr>
@@ -357,7 +214,7 @@ function buildResetHtml(code) {
           </tr>
           <tr>
             <td align="center" style="padding:12px 38px 5px;">
-              <div style="font-size:13px;color:#3b3b47;">验证码 5 分钟内有效。如非本人操作请忽略此邮件。</div>
+              <div style="font-size:13px;color:#3b3b47;">验证码 10 分钟内有效。如非本人操作请忽略此邮件。</div>
             </td>
           </tr>
           <tr>
@@ -406,7 +263,7 @@ function buildEmailChangeHtml(code) {
           </tr>
           <tr>
             <td align="center" style="padding:12px 38px 5px;">
-              <div style="font-size:13px;color:#3b3b47;">验证码 5 分钟内有效。换绑成功后请使用新邮箱登录。如非本人操作请忽略此邮件。</div>
+              <div style="font-size:13px;color:#3b3b47;">验证码 10 分钟内有效。换绑成功后请使用新邮箱登录。如非本人操作请忽略此邮件。</div>
             </td>
           </tr>
           <tr>

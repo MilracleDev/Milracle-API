@@ -1,9 +1,10 @@
-import { sql } from '@vercel/postgres';
+import { sql } from '../_utils/db.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { JWT_SECRET, MILKLOUD_CONFIG, FRONTEND_ORIGIN, GITHUB_CONFIG } from '../_utils/config.js';
 import { sendVerificationEmail, sendResetPasswordEmail, isEmailConfigured } from '../_utils/email.js';
+import { validateStrictEmail, validateLoginIdentifier } from '../_utils/emailValidation.js';
 import { rewriteUrlsInObject } from '../_utils/r2.js';
 import redis from '../_utils/redis.js';
 import { applyCors } from '../_utils/http.js';
@@ -247,16 +248,22 @@ export default async function handler(req, res) {
       return sendClientError(res, 400, 'Login and password are required', 'invalid_request');
     }
 
+    const loginCheck = validateLoginIdentifier(login);
+    if (!loginCheck.ok) {
+      return sendClientError(res, 400, loginCheck.error, loginCheck.code);
+    }
+
     try {
-      const { rows } = await sql`
-        SELECT * FROM Users WHERE email = ${login} OR username = ${login}
-      `;
+      const { rows } = loginCheck.isEmail
+        ? await sql`SELECT * FROM Users WHERE LOWER(TRIM(email)) = ${loginCheck.normalizedEmail}`
+        : await sql`SELECT * FROM Users WHERE username = ${loginCheck.value} OR LOWER(TRIM(email)) = ${loginCheck.normalizedEmail}`;
 
       if (rows.length === 0) {
         return sendClientError(res, 401, 'Invalid credentials', 'invalid_credentials');
       }
 
       const user = rows[0];
+      const canonicalUserEmail = String(user.email || '').trim().toLowerCase();
 
       // Check if user is banned
       if (user.status === 'banned') {
@@ -276,8 +283,8 @@ export default async function handler(req, res) {
           return sendClientError(res, 401, 'Invalid credentials', 'invalid_credentials');
         }
 
+        const rlKey = redis.key(`login_activate_rl:${canonicalUserEmail}`);
         try {
-          const rlKey = redis.key(`login_activate_rl:${user.email}`);
           const ok = await redis.set(rlKey, '1', 'EX', 30, 'NX');
           if (!ok) {
             return sendClientError(res, 429, '操作过于频繁，请 30 秒后再试', 'rate_limited');
@@ -291,13 +298,14 @@ export default async function handler(req, res) {
           const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
           await sql`
             INSERT INTO VerificationCodes (email, code, expires_at)
-            VALUES (${user.email}, ${code}, ${expiresAt})
+            VALUES (${canonicalUserEmail}, ${code}, ${expiresAt})
             ON CONFLICT (email)
             DO UPDATE SET code = ${code}, expires_at = ${expiresAt}
           `;
-          try { await redis.set(redis.key(`verify:${user.email}`), String(code), 'EX', 300); } catch (e) { console.warn('Failed to set verify code in Redis for login activation', e && e.message ? e.message : e); }
-          if (isEmailConfigured()) await sendVerificationEmail(user.email, code);
+          try { await redis.set(redis.key(`verify:${canonicalUserEmail}`), String(code), 'EX', 600); } catch (e) { console.warn('Failed to set verify code in Redis for login activation', e && e.message ? e.message : e); }
+          if (isEmailConfigured()) await sendVerificationEmail(canonicalUserEmail, code);
         } catch (e) {
+          try { await redis.del(rlKey); } catch { /* best-effort */ }
           console.warn('Failed to send activation code on login for pending user', e && e.message ? e.message : e);
         }
         return sendClientError(res, 403, 'Email not verified. Verification code has been sent.', 'email_unverified');
@@ -425,21 +433,37 @@ export default async function handler(req, res) {
   if (action === 'register') {
     if (req.method !== 'POST') return res.status(405).end();
 
-    const { email, username, password } = req.body;
+    const { email: rawEmail, username: rawUsername, password } = req.body;
 
-    if (!email || !username || !password) {
+    if (!rawEmail || !rawUsername || !password) {
       return sendClientError(res, 400, 'All fields are required', 'invalid_request');
+    }
+
+    const emailCheck = validateStrictEmail(rawEmail);
+    if (!emailCheck.ok) {
+      return sendClientError(res, 400, emailCheck.error, emailCheck.code);
+    }
+    const email = emailCheck.email;
+
+    if (typeof rawUsername !== 'string' || !rawUsername.trim()) {
+      return sendClientError(res, 400, '用户名不能为空', 'invalid_username');
+    }
+    const username = rawUsername.trim();
+
+    if (isProdEnv() && !isEmailConfigured()) {
+      console.error('[auth:register] SMTP not configured in production; rejecting registration.');
+      return sendClientError(res, 503, '邮件服务暂不可用，请稍后再试或联系管理员', 'email_service_unavailable');
     }
 
     try {
       const { rows: existing } = await sql`
-        SELECT * FROM Users WHERE email = ${email} OR username = ${username}
+        SELECT * FROM Users WHERE LOWER(TRIM(email)) = ${email} OR username = ${username}
       `;
 
       if (existing.length > 0) {
         // If already exists and is pending, resend verification code; otherwise reject
         const ex = existing[0];
-        if (ex.status === 'pending') {
+        if (ex.status === 'pending' && String(ex.email || '').trim().toLowerCase() === email) {
           try {
             const code = Math.floor(100000 + Math.random() * 900000).toString();
             const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
@@ -449,7 +473,7 @@ export default async function handler(req, res) {
               ON CONFLICT (email)
               DO UPDATE SET code = ${code}, expires_at = ${expiresAt}
             `;
-            try { await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 300), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]); } catch (e) { console.warn('Failed to set verification code in Redis (resend)', e && e.message ? e.message : e); }
+            try { await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 600), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]); } catch (e) { console.warn('Failed to set verification code in Redis (resend)', e && e.message ? e.message : e); }
 
             let sendInfo = null;
             try {
@@ -461,10 +485,11 @@ export default async function handler(req, res) {
               }
             } catch (e) {
               console.error('Failed to resend verification email for existing pending user:', e && e.message ? e.message : e);
+              return sendClientError(res, 500, '验证码邮件发送失败，请稍后重试', 'email_send_failed');
             }
 
             const resp = { message: 'User already registered and pending verification. Verification code resent.' };
-            if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production') {
+            if (!isProdEnv()) {
               resp.code = code;
               if (sendInfo && sendInfo.messageId) resp.messageId = sendInfo.messageId;
               if (sendInfo && sendInfo.response) resp.response = sendInfo.response;
@@ -472,7 +497,7 @@ export default async function handler(req, res) {
             return res.status(200).json(resp);
           } catch (e) {
             console.error('Failed to handle existing pending user on register:', e && e.message ? e.message : e);
-            return res.status(500).json({ error: 'Internal error' });
+            return res.status(500).json({ error: 'Internal error', code: 'register_failed' });
           }
         }
 
@@ -483,14 +508,14 @@ export default async function handler(req, res) {
       const passwordHash = await bcrypt.hash(password, salt);
 
       // Create user with pending status. We will attempt to send verification email
-      // and only return success if sending is attempted; if sending fails, remove user.
+      // and only return success if sending succeeds; if sending fails, remove user.
       const { rows } = await sql`
         INSERT INTO Users (email, username, password_hash, status)
         VALUES (${email}, ${username}, ${passwordHash}, 'pending')
         RETURNING id, username, email, avatar_url, role, status
       `;
 
-      // Generate and persist verification code
+      // Generate and persist verification code (unified 10-minute TTL across DB and Redis)
       const code = Math.floor(100000 + Math.random() * 900000).toString();
       const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
@@ -501,7 +526,7 @@ export default async function handler(req, res) {
         DO UPDATE SET code = ${code}, expires_at = ${expiresAt}
       `;
 
-      try { await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 300), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]); } catch (e) { console.warn('Failed to set verification code in Redis (register)', e && e.message ? e.message : e); }
+      try { await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 600), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]); } catch (e) { console.warn('Failed to set verification code in Redis (register)', e && e.message ? e.message : e); }
 
       let sendInfo = null;
       try {
@@ -514,14 +539,14 @@ export default async function handler(req, res) {
       } catch (e) {
         console.error('Failed to send verification email during register; removing created user:', e && e.message ? e.message : e);
         try { await sql`DELETE FROM Users WHERE email = ${email}`; } catch (err) { console.warn('Failed to delete user after failed verification send', err && err.message ? err.message : err); }
-        return res.status(500).json({ error: 'Failed to send verification email' });
+        return sendClientError(res, 500, '验证码邮件发送失败，请稍后重试', 'email_send_failed');
       }
 
       const userResp = { ...rows[0] };
       rewriteUrlsInObject(userResp);
 
       const resp = { message: 'Registration successful. Verification email sent.', user: userResp };
-      if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production') {
+      if (!isProdEnv()) {
         resp.code = code;
         if (sendInfo && sendInfo.messageId) resp.messageId = sendInfo.messageId;
         if (sendInfo && sendInfo.response) resp.response = sendInfo.response;
@@ -536,18 +561,23 @@ export default async function handler(req, res) {
   if (action === 'verify') {
     if (req.method !== 'POST') return res.status(405).end();
 
-    const { email } = req.body;
+    const emailCheck = validateStrictEmail(req.body?.email);
+    if (!emailCheck.ok) {
+      return sendClientError(res, 400, emailCheck.error, emailCheck.code);
+    }
+    const email = emailCheck.email;
 
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
+    if (isProdEnv() && !isEmailConfigured()) {
+      console.error('[auth:verify] SMTP not configured in production.');
+      return sendClientError(res, 503, '邮件服务暂不可用，请稍后再试或联系管理员', 'email_service_unavailable');
     }
 
+    const rlKey = redis.key(`verify_rl:${email}`);
     try {
-      // Rate limit: once per 30 seconds per email
+      // Rate limit: once per 30 seconds per normalized email
       try {
-        const rlKey = redis.key(`verify_rl:${email}`);
         const ok = await redis.set(rlKey, '1', 'EX', 30, 'NX');
-        if (!ok) return res.status(429).json({ error: 'Too many requests. Please wait 30 seconds.' });
+        if (!ok) return sendClientError(res, 429, '操作过于频繁，请 30 秒后再试', 'rate_limited');
       } catch (e) {
         console.warn('Rate limiter (verify) check failed, allowing request by default', e && e.message ? e.message : e);
       }
@@ -562,46 +592,35 @@ export default async function handler(req, res) {
         DO UPDATE SET code = ${code}, expires_at = ${expiresAt}
       `;
 
-      // Also store in Redis with 5 minute TTL for fast validation (bounded with timeout)
+      // Unified 10-minute TTL in Redis and Postgres
       try {
-        await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 300), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]);
+        await Promise.race([redis.set(redis.key(`verify:${email}`), String(code), 'EX', 600), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]);
       } catch (e) {
         console.warn('Failed to set verification code in Redis', e && e.message ? e.message : e);
       }
 
-      if (process.env.NODE_ENV !== 'production') console.log(`Verification code for ${email}: ${code}`);
+      if (!isProdEnv()) console.log(`Verification code for ${email}: ${code}`);
 
-      // Attempt to send verification email. If sending fails, still return success
-      // but capture send info so we can return it in non-production and improve diagnostics.
       let sendInfo = null;
-      try {
-        if (!isEmailConfigured()) {
-          console.warn('Email not configured; skipping sending verification email.');
-          sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
-        } else {
-          // Await the send so we capture messageId/response or any error for diagnostics.
-          try {
-            sendInfo = await sendVerificationEmail(email, code);
-            console.info('Verification email sent:', sendInfo && (sendInfo.messageId || sendInfo.response || sendInfo));
-          } catch (e) {
-            console.error('Failed to send verification email:', e && e.message ? e.message : e);
-            sendInfo = { ok: false, error: e && e.message ? e.message : String(e) };
-          }
+      if (!isEmailConfigured()) {
+        console.warn('Email not configured; skipping sending verification email.');
+        sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
+      } else {
+        try {
+          sendInfo = await sendVerificationEmail(email, code);
+          console.info('Verification email sent:', sendInfo && (sendInfo.messageId || sendInfo.response || sendInfo));
+        } catch (e) {
+          console.error('Failed to send verification email:', e && e.message ? e.message : e);
+          try { await redis.del(rlKey); } catch { /* release rate-limit on SMTP failure */ }
+          return sendClientError(res, 500, '验证码邮件发送失败，请稍后重试', 'email_send_failed');
         }
-        console.info('Verification email result (info):', sendInfo && (sendInfo.messageId || sendInfo.response || sendInfo));
-      } catch (e) {
-        console.error('Failed to attempt sending verification email:', e && e.message ? e.message : e);
-        sendInfo = { ok: false, error: e && e.message ? e.message : String(e) };
       }
 
       const resp = { message: 'Verification code sent' };
-      // In non-production environments, include the code and send info to make local
-      // testing easier when email delivery might be unreliable.
-      if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production') {
+      if (!isProdEnv()) {
         resp.code = code;
         if (sendInfo && sendInfo.messageId) resp.messageId = sendInfo.messageId;
         if (sendInfo && sendInfo.response) resp.response = sendInfo.response;
-        if (sendInfo && sendInfo.error) resp.error = sendInfo.error;
         if (sendInfo && sendInfo.skipped) resp.skipped = sendInfo.skipped;
       }
       if (!isEmailConfigured()) {
@@ -609,6 +628,7 @@ export default async function handler(req, res) {
       }
       return res.status(200).json(resp);
     } catch (error) {
+      try { await redis.del(rlKey); } catch { /* best-effort */ }
       return sendError(res, error, { status: 500, publicMessage: '发送验证码失败，请稍后重试', code: 'verify_failed' });
     }
   }
@@ -616,26 +636,33 @@ export default async function handler(req, res) {
   if (action === 'reset-password') {
     if (req.method !== 'POST') return res.status(405).end();
 
-    const { email, code, newPassword } = req.body;
+    const { email: rawEmail, code, newPassword } = req.body;
 
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
+    const emailCheck = validateStrictEmail(rawEmail);
+    if (!emailCheck.ok) {
+      return sendClientError(res, 400, emailCheck.error, emailCheck.code);
     }
+    const email = emailCheck.email;
 
     try {
       // Mode A: send reset code (single-action flow, replaces old forgot-password)
       if (!code && !newPassword) {
+        if (isProdEnv() && !isEmailConfigured()) {
+          console.error('[auth:reset-password] SMTP not configured in production.');
+          return sendClientError(res, 503, '邮件服务暂不可用，请稍后再试或联系管理员', 'email_service_unavailable');
+        }
+
         // 限流前移：先限流再查库，避免接口被当免费邮件通道打
+        const rlKey = redis.key(`pwreset_rl:${email}`);
         try {
-          const rlKey = redis.key(`pwreset_rl:${email}`);
           const ok = await redis.set(rlKey, '1', 'EX', 30, 'NX');
-          if (!ok) return res.status(429).json({ error: 'Too many requests. Please wait 30 seconds.' });
+          if (!ok) return sendClientError(res, 429, '操作过于频繁，请 30 秒后再试', 'rate_limited');
         } catch (e) {
           console.warn('Rate limiter (pwreset) check failed, allowing request by default', e && e.message ? e.message : e);
         }
 
-        // 不暴露邮箱是否存在：不存在时同样返回成功语义（只是不发邮件）
-        const { rows } = await sql`SELECT id FROM Users WHERE email = ${email}`;
+        // 不暴露邮箱是否存在：不存在时同样返回成功语义（只是不发邮件）；兼容旧库可能存在空格/大写邮箱
+        const { rows } = await sql`SELECT id, email FROM Users WHERE LOWER(TRIM(email)) = ${email} LIMIT 1`;
         if (rows.length === 0) {
           return res.status(200).json({ message: 'If the account exists, a password reset code has been sent' });
         }
@@ -650,47 +677,44 @@ export default async function handler(req, res) {
           DO UPDATE SET code = ${resetCode}, expires_at = ${expiresAt}
         `;
 
-        // Also store in Redis with 5 minute TTL for faster validation (bounded with timeout)
+        // Unified 10-minute TTL in Redis and Postgres
         try {
-          await Promise.race([redis.set(redis.key(`pwreset:${email}`), String(resetCode), 'EX', 300), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]);
+          await Promise.race([redis.set(redis.key(`pwreset:${email}`), String(resetCode), 'EX', 600), new Promise((_, rej) => setTimeout(() => rej(new Error('redis.set timeout')), 3000))]);
         } catch (e) {
           console.warn('Failed to set password reset code in Redis', e && e.message ? e.message : e);
         }
 
-        if (process.env.NODE_ENV !== 'production') console.log(`Password reset code for ${email}: ${resetCode}`);
+        if (!isProdEnv()) console.log(`Password reset code for ${email}: ${resetCode}`);
 
         let sendInfo = null;
-        try {
-          if (!isEmailConfigured()) {
-            console.warn('Email not configured; skipping sending password reset email.');
-            sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
-          } else {
-            try {
-              sendInfo = await sendResetPasswordEmail(email, resetCode);
-              console.info('Password reset email sent:', sendInfo && (sendInfo.messageId || sendInfo.response || sendInfo));
-            } catch (e) {
-              console.error('Failed to send password reset email (timed/errored):', e && e.message ? e.message : e);
-              return res.status(500).json({ error: 'Failed to send password reset email' });
-            }
+        if (!isEmailConfigured()) {
+          console.warn('Email not configured; skipping sending password reset email.');
+          sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
+        } else {
+          try {
+            sendInfo = await sendResetPasswordEmail(email, resetCode);
+            console.info('Password reset email sent:', sendInfo && (sendInfo.messageId || sendInfo.response || sendInfo));
+          } catch (e) {
+            console.error('Failed to send password reset email (timed/errored):', e && e.message ? e.message : e);
+            try { await redis.del(rlKey); } catch { /* release rate limit so user can retry */ }
+            return sendClientError(res, 500, '密码重置邮件发送失败，请稍后重试', 'email_send_failed');
           }
-        } catch (e) {
-          console.error('Failed to attempt sending password reset email:', e && e.message ? e.message : e);
-          return res.status(500).json({ error: 'Failed to send password reset email' });
         }
 
         const resp = { message: 'Password reset code sent' };
-        if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production') {
+        if (!isProdEnv()) {
           resp.code = resetCode;
           if (sendInfo && sendInfo.messageId) resp.messageId = sendInfo.messageId;
           if (sendInfo && sendInfo.response) resp.response = sendInfo.response;
-          if (sendInfo && sendInfo.error) resp.error = sendInfo.error;
+          if (sendInfo && sendInfo.skipped) resp.skipped = sendInfo.skipped;
         }
         return res.status(200).json(resp);
       }
 
       // Mode B: apply password reset
-      if (!code || !newPassword) {
-        return res.status(400).json({ error: 'code and newPassword are required to complete reset' });
+      const normalizedCode = String(code || '').trim();
+      if (!normalizedCode || !newPassword) {
+        return sendClientError(res, 400, 'code and newPassword are required to complete reset', 'invalid_request');
       }
 
       // 防爆破：同一邮箱 10 分钟窗口最多 10 次尝试（与换邮箱的 attempt 限制对齐）
@@ -698,7 +722,7 @@ export default async function handler(req, res) {
         const attemptKey = redis.key(`pwreset_attempts:${email}`);
         const attempts = parseInt((await redis.get(attemptKey)) || '0', 10);
         if (attempts >= 10) {
-          return res.status(429).json({ error: '尝试次数过多，请重新获取验证码' });
+          return sendClientError(res, 429, '尝试次数过多，请重新获取验证码', 'too_many_attempts');
         }
         await redis.set(attemptKey, String(attempts + 1), 'EX', 600);
       } catch (e) {
@@ -710,27 +734,27 @@ export default async function handler(req, res) {
       const cached = await redis.get(redisKey);
       let valid = false;
 
-      if (cached && String(cached) === String(code)) {
+      if (cached && String(cached) === normalizedCode) {
         valid = true;
         await redis.del(redisKey);
-        try { await sql`DELETE FROM PasswordResetCodes WHERE email = ${email}`; } catch (e) { console.warn('Failed to delete pwreset from DB after Redis hit', e && e.message ? e.message : e); }
+        try { await sql`DELETE FROM PasswordResetCodes WHERE LOWER(TRIM(email)) = ${email}`; } catch (e) { console.warn('Failed to delete pwreset from DB after Redis hit', e && e.message ? e.message : e); }
       } else {
         const { rows: codes } = await sql`
           SELECT * FROM PasswordResetCodes
-          WHERE email = ${email} AND code = ${code} AND expires_at > NOW()
+          WHERE LOWER(TRIM(email)) = ${email} AND code = ${normalizedCode} AND expires_at > NOW()
         `;
         if (codes.length > 0) {
           valid = true;
-          await sql`DELETE FROM PasswordResetCodes WHERE email = ${email}`;
+          await sql`DELETE FROM PasswordResetCodes WHERE LOWER(TRIM(email)) = ${email}`;
         }
       }
 
-      if (!valid) return res.status(400).json({ error: 'Invalid or expired reset code' });
+      if (!valid) return sendClientError(res, 400, 'Invalid or expired reset code', 'invalid_code');
 
       const salt = await bcrypt.genSalt(10);
       const passwordHash = await bcrypt.hash(newPassword, salt);
 
-      await sql`UPDATE Users SET password_hash = ${passwordHash} WHERE email = ${email}`;
+      await sql`UPDATE Users SET password_hash = ${passwordHash} WHERE LOWER(TRIM(email)) = ${email}`;
 
       try { await redis.del(redis.key(`pwreset_attempts:${email}`)); } catch { /* best-effort */ }
 
@@ -977,9 +1001,9 @@ export default async function handler(req, res) {
         return sendUpstreamParseError(res, 'Failed to parse userinfo from Milkloud', 'milkloud_userinfo_parse_failed', rawUserResp.status, userinfoText);
       }
 
-      const email = userData.email;
+      const email = typeof userData.email === 'string' ? userData.email.trim().toLowerCase() : '';
       const milkloudId = userData.sub; // OIDC unique identifier
-      const username = userData.preferred_username || userData.name || email.split('@')[0];
+      const username = userData.preferred_username || userData.name || (email ? email.split('@')[0] : `user_${milkloudId}`);
       const avatarUrl = normalizeMilkloudAvatarUrl(userData.picture);
 
       // 3. Find or create user - check if user is already logged in for manual binding
@@ -1007,7 +1031,7 @@ export default async function handler(req, res) {
         if (usersById.length > 0) {
           user = usersById[0];
         } else {
-          let { rows: usersByEmail } = await sql`SELECT * FROM Users WHERE email = ${email}`;
+          let { rows: usersByEmail } = await sql`SELECT * FROM Users WHERE LOWER(TRIM(email)) = ${email}`;
           if (usersByEmail.length > 0) {
             user = usersByEmail[0];
             await sql`UPDATE Users SET milkloud_id = ${milkloudId} WHERE id = ${user.id}`;
@@ -1301,9 +1325,10 @@ export default async function handler(req, res) {
       // 未绑定：按邮箱关联已有账号，否则自动注册
       let account = null;
       let createdNew = false;
-      if (ghUser.email) {
-        const byEmail = await queryUserBy('email', ghUser.email);
-        if (byEmail) account = byEmail;
+      const normalizedGhEmail = typeof ghUser.email === 'string' ? ghUser.email.trim().toLowerCase() : '';
+      if (normalizedGhEmail) {
+        const { rows: byEmailRows } = await sql`SELECT * FROM Users WHERE LOWER(TRIM(email)) = ${normalizedGhEmail} LIMIT 1`;
+        if (byEmailRows.length > 0) account = byEmailRows[0];
       }
 
       if (account) {
@@ -1314,7 +1339,7 @@ export default async function handler(req, res) {
         account.github_id = githubId;
         account.github_username = githubLoginName;
       } else {
-        if (!ghUser.email) {
+        if (!normalizedGhEmail) {
           return sendClientError(res, 400, 'GitHub 账号没有可用邮箱，无法自动创建账号；请先注册后绑定', 'github_email_missing');
         }
         // 用户名占用时回退到 gh<id>（id 唯一，必然可用）
@@ -1324,7 +1349,7 @@ export default async function handler(req, res) {
         const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
         const { rows: createdRows } = await sql`
           INSERT INTO Users (email, username, password_hash, status, github_id, github_username)
-          VALUES (${ghUser.email}, ${username}, ${passwordHash}, 'active', ${githubId}, ${githubLoginName})
+          VALUES (${normalizedGhEmail}, ${username}, ${passwordHash}, 'active', ${githubId}, ${githubLoginName})
           RETURNING id, username, email, avatar_url, bio, role, status, milkloud_id, github_id, github_username, created_at
         `;
         account = createdRows[0];
@@ -1394,8 +1419,14 @@ export default async function handler(req, res) {
   if (action === 'activate') {
     if (req.method !== 'POST') return res.status(405).end();
 
-    const { email, code } = req.body;
-    if (!email || !code) return res.status(400).json({ error: 'email and code required' });
+    const { email: rawEmail, code } = req.body;
+    const emailCheck = validateStrictEmail(rawEmail);
+    if (!emailCheck.ok) {
+      return sendClientError(res, 400, emailCheck.error, emailCheck.code);
+    }
+    const email = emailCheck.email;
+    const normalizedCode = String(code || '').trim();
+    if (!normalizedCode) return sendClientError(res, 400, 'email and code required', 'invalid_request');
 
     try {
       // 防爆破：同一邮箱 10 分钟窗口最多 10 次尝试
@@ -1403,7 +1434,7 @@ export default async function handler(req, res) {
         const attemptKey = redis.key(`activate_attempts:${email}`);
         const attempts = parseInt((await redis.get(attemptKey)) || '0', 10);
         if (attempts >= 10) {
-          return res.status(429).json({ error: '尝试次数过多，请重新获取验证码' });
+          return sendClientError(res, 429, '尝试次数过多，请重新获取验证码', 'too_many_attempts');
         }
         await redis.set(attemptKey, String(attempts + 1), 'EX', 600);
       } catch (e) {
@@ -1414,24 +1445,25 @@ export default async function handler(req, res) {
       const cached = await redis.get(redisKey);
       let valid = false;
 
-      if (cached && String(cached) === String(code)) {
+      if (cached && String(cached) === normalizedCode) {
         valid = true;
         await redis.del(redisKey);
-        try { await sql`DELETE FROM VerificationCodes WHERE email = ${email}`; } catch (e) { console.warn('Failed to delete verification code from DB after Redis hit', e && e.message ? e.message : e); }
+        try { await sql`DELETE FROM VerificationCodes WHERE LOWER(TRIM(email)) = ${email}`; } catch (e) { console.warn('Failed to delete verification code from DB after Redis hit', e && e.message ? e.message : e); }
       } else {
         const { rows: codes } = await sql`
-          SELECT * FROM VerificationCodes WHERE email = ${email} AND code = ${code} AND expires_at > NOW()
+          SELECT * FROM VerificationCodes WHERE LOWER(TRIM(email)) = ${email} AND code = ${normalizedCode} AND expires_at > NOW()
         `;
         if (codes.length > 0) {
           valid = true;
-          await sql`DELETE FROM VerificationCodes WHERE email = ${email}`;
+          await sql`DELETE FROM VerificationCodes WHERE LOWER(TRIM(email)) = ${email}`;
         }
       }
 
-      if (!valid) return res.status(400).json({ error: 'Invalid or expired verification code' });
+      if (!valid) return sendClientError(res, 400, 'Invalid or expired verification code', 'invalid_code');
 
       // Set user status to active
-      await sql`UPDATE Users SET status = 'active' WHERE email = ${email}`;
+      await sql`UPDATE Users SET status = 'active' WHERE LOWER(TRIM(email)) = ${email}`;
+      try { await redis.del(redis.key(`activate_attempts:${email}`)); } catch { /* best-effort */ }
       return res.status(200).json({ message: 'Account activated' });
     } catch (e) {
       return sendError(res, e, { status: 500, publicMessage: '账号激活失败，请稍后重试', code: 'activate_failed' });

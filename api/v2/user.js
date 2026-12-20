@@ -13,10 +13,9 @@ import logger from '../_utils/logger.js';
 // Handle all user-related endpoints: /api/v2/user?action=update|change-password|detail|follow|list
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
+import { validateStrictEmail } from '../_utils/emailValidation.js';
 
 const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function normalizeUserDetailPayload(payload) {
   if (!payload || !payload.data || !Array.isArray(payload.data.charts)) return payload;
@@ -275,10 +274,11 @@ export default async function handler(req, res) {
       return res.status(401).json({ error: err.message });
     }
 
-    const newEmail = String(req.body?.email || '').trim().toLowerCase();
-    if (!EMAIL_RE.test(newEmail)) {
-      return res.status(400).json({ error: '邮箱格式不正确', code: 'invalid_email' });
+    const emailCheck = validateStrictEmail(req.body?.email);
+    if (!emailCheck.ok) {
+      return res.status(400).json({ error: emailCheck.error, code: emailCheck.code });
     }
+    const newEmail = emailCheck.email;
 
     try {
       // 身份确认：必须提供并校验当前密码，防止会话被盗后直接改绑邮箱
@@ -294,18 +294,25 @@ export default async function handler(req, res) {
       }
 
       // 已被他人占用 / 与当前邮箱相同：直接拒绝，避免白跑一次验证码
-      const { rows: taken } = await sql`SELECT id FROM Users WHERE email = ${newEmail} AND id <> ${me.id}`;
+      const { rows: taken } = await sql`SELECT id FROM Users WHERE LOWER(TRIM(email)) = ${newEmail} AND id <> ${me.id}`;
       if (taken.length > 0) {
         return res.status(409).json({ error: '该邮箱已被其他账号使用', code: 'email_taken' });
       }
       const { rows: mine } = await sql`SELECT email FROM Users WHERE id = ${me.id}`;
-      if (mine.length && String(mine[0].email || '').toLowerCase() === newEmail) {
+      if (mine.length && String(mine[0].email || '').trim().toLowerCase() === newEmail) {
         return res.status(400).json({ error: '新邮箱与当前邮箱相同', code: 'email_unchanged' });
       }
 
+      const { sendEmailChangeEmail, isEmailConfigured } = await import('../_utils/email.js');
+      const emailConfigured = isEmailConfigured();
+      if (process.env.NODE_ENV === 'production' && !emailConfigured) {
+        console.error('[user:send-email-code] SMTP not configured in production.');
+        return res.status(503).json({ error: '邮件服务暂不可用，请稍后再试或联系管理员', code: 'email_service_unavailable' });
+      }
+
       // 频率限制：同一账号 30 秒一次
+      const rlKey = redis.key(`emailchange_rl:${me.id}`);
       try {
-        const rlKey = redis.key(`emailchange_rl:${me.id}`);
         const ok = await redis.set(rlKey, '1', 'EX', 30, 'NX');
         if (!ok) return res.status(429).json({ error: '操作过于频繁，请 30 秒后再试', code: 'rate_limited' });
       } catch (e) {
@@ -329,10 +336,7 @@ export default async function handler(req, res) {
       }
 
       let sendInfo = null;
-      let emailConfigured = false;
       try {
-        const { sendEmailChangeEmail, isEmailConfigured } = await import('../_utils/email.js');
-        emailConfigured = isEmailConfigured();
         if (!emailConfigured) {
           console.warn('Email not configured; skipping sending email change code.');
           sendInfo = { ok: false, skipped: true, message: 'SMTP not configured' };
@@ -341,6 +345,7 @@ export default async function handler(req, res) {
         }
       } catch (e) {
         console.error('Failed to send email change code:', e && e.message ? e.message : e);
+        try { await redis.del(rlKey); } catch { /* release rate-limit on SMTP failure */ }
         return res.status(500).json({ error: '验证码发送失败，请稍后重试', code: 'email_send_failed' });
       }
 
@@ -370,11 +375,12 @@ export default async function handler(req, res) {
       return res.status(401).json({ error: err.message });
     }
 
-    const newEmail = String(req.body?.email || '').trim().toLowerCase();
-    const code = String(req.body?.code || '').trim();
-    if (!EMAIL_RE.test(newEmail)) {
-      return res.status(400).json({ error: '邮箱格式不正确', code: 'invalid_email' });
+    const emailCheck = validateStrictEmail(req.body?.email);
+    if (!emailCheck.ok) {
+      return res.status(400).json({ error: emailCheck.error, code: emailCheck.code });
     }
+    const newEmail = emailCheck.email;
+    const code = String(req.body?.code || '').trim();
     if (!code) {
       return res.status(400).json({ error: '请输入验证码', code: 'code_required' });
     }
@@ -417,7 +423,7 @@ export default async function handler(req, res) {
       }
 
       // 二次确认邮箱未被占用（并发保护）
-      const { rows: taken } = await sql`SELECT id FROM Users WHERE email = ${newEmail} AND id <> ${me.id}`;
+      const { rows: taken } = await sql`SELECT id FROM Users WHERE LOWER(TRIM(email)) = ${newEmail} AND id <> ${me.id}`;
       if (taken.length > 0) {
         return res.status(409).json({ error: '该邮箱已被其他账号使用', code: 'email_taken' });
       }

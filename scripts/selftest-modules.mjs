@@ -4,8 +4,9 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'selftest-placeholder';
 process.env.NODE_ENV = 'production';
 
 const handlers = ['auth', 'user', 'charts', 'scores', 'records', 'resource_packs',
-  'studio', 'tickets', 'content', 'admin', 'upload', 'convert-zip'];
+  'rooms', 'studio', 'tickets', 'content', 'admin', 'upload', 'convert-zip'];
 const utils = ['redis', 'cache', 'localCache', 'respond', 'config', 'http', 'auth',
+  'email', 'emailValidation',
   'logger', 'db', 'chartCache', 'scoreCache', 'auditLog', 'r2', 'timing', 'milracleCrypto', 'mrp', 'asar'];
 
 let bad = 0;
