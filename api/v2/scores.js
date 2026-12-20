@@ -10,8 +10,11 @@ import localCache from '../_utils/localCache.js';
 import { invalidateScoreCaches } from '../_utils/scoreCache.js';
 
 // Handle all scores-related endpoints: /api/v2/scores?action=recent|leaderboard|user|upload
+// Also hosts rewritten multiplayer room routes (/api/v2/rooms -> /api/v2/scores?__route=rooms)
+// to stay within Vercel Hobby's 12 Serverless Function deployment cap.
 import { attachTiming } from '../_utils/timing.js';
 import { applyCors } from '../_utils/http.js';
+import roomsHandler from '../_utils/roomsHandler.js';
 
 const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
 
@@ -130,6 +133,10 @@ async function serveCachedScoreList({ res, cacheKey, redisTtl, localTtl = 30, la
 }
 
 export default async function handler(req, res) {
+  const routeParam = Array.isArray(req.query?.__route) ? req.query.__route[0] : req.query?.__route;
+  if (routeParam === 'rooms' || (typeof req.url === 'string' && req.url.startsWith('/api/v2/rooms'))) {
+    return roomsHandler(req, res);
+  }
   if (applyCors(req, res)) return;
   attachTiming(req, res, 'scores');
   let { action, chartId, user_id } = req.query;

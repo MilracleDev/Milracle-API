@@ -18,7 +18,8 @@ const { JWT_SECRET } = await import('../api/_utils/config.js');
 process.env.NODE_ENV = 'production';
 process.env.POSTGRES_URL = 'postgresql://test:test@localhost:5432/milracle_test';
 
-const { default: roomsHandler } = await import('../api/v2/rooms.js');
+// Exercise the actual Vercel rewrite target (api/v2/scores.js with __route=rooms)
+const { default: scoresEntryHandler } = await import('../api/v2/scores.js');
 const jwt = (await import('jsonwebtoken')).default;
 
 const secret = JWT_SECRET || 'fallback-room-test-secret';
@@ -28,9 +29,9 @@ function invoke({ method = 'POST', query = {}, token = null, body = {} } = {}) {
   return new Promise((resolve, reject) => {
     const req = new EventEmitter();
     req.method = method;
-    req.url = '/api/v2/rooms';
+    req.url = '/api/v2/scores?__route=rooms';
     req.headers = token ? { authorization: `Bearer ${token}` } : {};
-    req.query = { ...query };
+    req.query = { __route: 'rooms', ...query };
     req.body = body;
 
     const res = new EventEmitter();
@@ -43,7 +44,7 @@ function invoke({ method = 'POST', query = {}, token = null, body = {} } = {}) {
     res.send = (payload) => { res.body = payload; res.emit('finish'); resolve({ status: res.statusCode, headers: res.headers, body: payload }); return res; };
     res.end = (payload) => { res.body = payload; res.emit('finish'); resolve({ status: res.statusCode, headers: res.headers, body: payload }); return res; };
 
-    roomsHandler(req, res).catch(reject);
+    scoresEntryHandler(req, res).catch(reject);
   });
 }
 

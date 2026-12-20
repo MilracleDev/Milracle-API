@@ -112,9 +112,16 @@ const server = http.createServer(async (req, res) => {
     return res.status(404).json({ error: 'Not found' });
   }
 
+  let routeName = url.pathname.slice('/api/'.length);
+  const rewrittenQuery = {};
+  if (routeName === 'v2/rooms') {
+    routeName = 'v2/scores';
+    rewrittenQuery.__route = 'rooms';
+  }
+
   let mod;
   try {
-    mod = await loadModule(url.pathname.slice('/api/'.length));
+    mod = await loadModule(routeName);
   } catch (err) {
     console.error('[dev] failed to load handler:', err);
     return res.status(500).json({ error: 'Handler load failed', detail: String((err && err.message) || err) });
@@ -123,7 +130,7 @@ const server = http.createServer(async (req, res) => {
     return res.status(404).json({ error: 'Not found' });
   }
 
-  req.query = parseQuery(url.searchParams);
+  req.query = { ...parseQuery(url.searchParams), ...rewrittenQuery };
   req.body = undefined;
 
   const contentType = String(req.headers['content-type'] || '');

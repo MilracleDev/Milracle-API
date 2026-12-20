@@ -1,11 +1,11 @@
 /* eslint-env node */
 import crypto from 'crypto';
-import { sql } from '../_utils/db.js';
-import redis from '../_utils/redis.js';
-import { verifyToken } from '../_utils/auth.js';
-import { applyCors } from '../_utils/http.js';
-import { rewriteUrlsInObject } from '../_utils/r2.js';
-import { attachTiming } from '../_utils/timing.js';
+import { sql } from './db.js';
+import redis from './redis.js';
+import { verifyToken } from './auth.js';
+import { applyCors } from './http.js';
+import { rewriteUrlsInObject } from './r2.js';
+import { attachTiming } from './timing.js';
 
 // Multiplayer Room API: /api/v2/rooms?action=create|join|state|leave|pick-chart|ready|start|finish|reset|kick
 // - 6-digit numeric invite codes stored in Redis (2h TTL)

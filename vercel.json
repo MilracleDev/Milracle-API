@@ -6,6 +6,12 @@
       "maxDuration": 30
     }
   },
+  "rewrites": [
+    {
+      "source": "/api/v2/rooms",
+      "destination": "/api/v2/scores?__route=rooms"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",
